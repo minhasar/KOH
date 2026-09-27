@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+   2026-09-09: explicitly includes koh_save.dat (wood/gold/food/xp and every
+   villager/soldier/building, "the scores"; see MainActivity.getSaveFilePath()
+   and main.cpp's saveToFile()/loadFromFile()) in both Android's cloud
+   (Google account) backup and same-account device-to-device transfer, so
+   progress survives an uninstall/reinstall on the same Google account, per
+   the user's explicit request. This governs Android 12+ (API 31+); the
+   pre-12 fallback is backup_rules.xml, kept in sync with the same include
+   since this app's minSdk (30) is one version below that cutoff.
+
+   An explicit include is used (rather than relying on the default
+   "back up everything" behavior an empty cloud-backup block already gets)
+   so the one file this game actually needs backed up survives even if
+   something else, such as a cache dir or a future large asset, gets added
+   under filesDir later without also being deliberately excluded.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="file" path="koh_save.dat"/>
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="koh_save.dat"/>
+    </device-transfer>
+</data-extraction-rules>

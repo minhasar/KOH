@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+   2026-09-09: pre-Android-12 (API 23-30) counterpart to
+   data_extraction_rules.xml. This app's minSdk is 30, so this file is what
+   actually governs Auto Backup on that minimum-supported version (the
+   template's own comment about which API range uses this file has it
+   backwards: fullBackupContent, i.e. this file, is read on API 23-30, and
+   is what's ignored starting at API 31, where data_extraction_rules.xml
+   takes over instead). Includes koh_save.dat (wood/gold/food/xp and every
+   villager/soldier/building, "the scores") so it's backed up to the
+   player's Google account and restored automatically on reinstall on API
+   30 too, matching data_extraction_rules.xml's behavior on 31+.
+-->
+<full-backup-content>
+    <include domain="file" path="koh_save.dat"/>
+</full-backup-content>
