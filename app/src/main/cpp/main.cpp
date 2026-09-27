@@ -88,6 +88,29 @@ static float gThreatInfoY = 0.0f;
 // gFactoryResetRequested above, just carrying a position along with the
 // flag. Consumed once per loop iteration by
 // focusCameraOnThreatIfRequested() below.
+// 2026-10-17: snapshot of GameLogic::getAchievementsSnapshot() for the
+// redesigned (native Android) Achievements screen -- same cadence and
+// cross-thread rule as gKingdomStatsSnapshot above. Read once via
+// nativeGetAchievementsSnapshot() when the screen opens.
+static std::mutex gAchievementsMutex;
+static std::string gAchievementsSnapshot;
+
+// 2026-10-17: a fallen hero tapped on that screen (Call to the Ancestors).
+// Set from the UI thread by nativeInvokeAncestorBlessing(), consumed once
+// per loop iteration on the game thread by
+// invokeAncestorBlessingIfRequested() below, which is the only place
+// tryInvokeAncestorBlessing() is called from now. -1 = nothing pending.
+static std::atomic<int> gBlessingRequestIndex{-1};
+
+// 2026-10-17: Android Back button support. gNativePopupOpen mirrors
+// Renderer::isAnyPopupOpen() once per loop iteration so the UI thread can
+// decide, without touching the Renderer, whether Back should close an
+// in-game panel or offer to leave the game (nativeIsAnyGamePopupOpen()).
+// gCloseNativePopupsRequested is set by nativeCloseGamePopups() and
+// consumed in the loop by syncGamePopupsForBackButton() below.
+static std::atomic<bool> gNativePopupOpen{false};
+static std::atomic<bool> gCloseNativePopupsRequested{false};
+
 static std::mutex gCameraFocusMutex;
 static bool gCameraFocusRequested = false;
 static float gCameraFocusX = 0.0f;
@@ -237,6 +260,36 @@ static void focusCameraOnThreatIfRequested(android_app *pApp) {
 }
 
 /*!
+ * 2026-10-17: consumes gBlessingRequestIndex (see its doc comment). The
+ * screen only offers heroes when the blessing is available, and
+ * tryInvokeAncestorBlessing() queues its own message naming the hero on
+ * success; a request that lost a race (already used today) is just dropped.
+ */
+/*!
+ * 2026-10-17: see gNativePopupOpen's doc comment. Closes the game's panels
+ * if Back asked for it, then republishes whether any are still open. With
+ * no window (no Renderer) nothing can be open.
+ */
+static void syncGamePopupsForBackButton(android_app *pApp) {
+    if (!pApp || !pApp->userData) {
+        gCloseNativePopupsRequested.store(false);
+        gNativePopupOpen.store(false);
+        return;
+    }
+    auto *pRenderer = reinterpret_cast<Renderer *>(pApp->userData);
+    if (gCloseNativePopupsRequested.exchange(false)) {
+        pRenderer->closeAllPopups();
+    }
+    gNativePopupOpen.store(pRenderer->isAnyPopupOpen());
+}
+
+static void invokeAncestorBlessingIfRequested() {
+    int index = gBlessingRequestIndex.exchange(-1);
+    if (index < 0 || !gGame) return;
+    gGame->tryInvokeAncestorBlessing(index);
+}
+
+/*!
  * Handles commands sent to this Android application
  * @param pApp the app the commands are coming from
  * @param cmd the command to handle
@@ -374,6 +427,49 @@ Java_com_koh_myapplication_MainActivity_nativeFocusCameraOnThreat(JNIEnv *env, j
 }
 
 /*!
+ * 2026-10-17: Kotlin -> native, called when the Achievements screen opens
+ * (MainActivity.showAchievementsOverlay()). Copies gAchievementsSnapshot
+ * under its mutex -- never touches gGame from this (UI) thread.
+ */
+JNIEXPORT jstring JNICALL
+Java_com_koh_myapplication_MainActivity_nativeGetAchievementsSnapshot(JNIEnv *env, jobject activity) {
+    std::string snapshot;
+    {
+        std::lock_guard<std::mutex> lock(gAchievementsMutex);
+        snapshot = gAchievementsSnapshot;
+    }
+    return env->NewStringUTF(snapshot.c_str());
+}
+
+/*!
+ * 2026-10-17: Kotlin -> native, a fallen hero confirmed on the Achievements
+ * screen. Just records the request for the game thread (see
+ * gBlessingRequestIndex), same hand-off rule as every other UI-thread call
+ * in this file.
+ */
+/*!
+ * 2026-10-17: Kotlin -> native, Back button: is one of the game's own
+ * panels open right now? Reads the atomic kept current on the game thread.
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_koh_myapplication_MainActivity_nativeIsAnyGamePopupOpen(JNIEnv *env, jobject activity) {
+    return gNativePopupOpen.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+/*! 2026-10-17: Kotlin -> native, Back button: close the game's open panels (next loop iteration). */
+JNIEXPORT void JNICALL
+Java_com_koh_myapplication_MainActivity_nativeCloseGamePopups(JNIEnv *env, jobject activity) {
+    gCloseNativePopupsRequested.store(true);
+    gNativePopupOpen.store(false); // so a second quick Back press doesn't get swallowed too
+}
+
+JNIEXPORT void JNICALL
+Java_com_koh_myapplication_MainActivity_nativeInvokeAncestorBlessing(JNIEnv *env, jobject activity,
+                                                                      jint fallenHeroIndex) {
+    gBlessingRequestIndex.store((int) fallenHeroIndex);
+}
+
+/*!
  * Enable the motion events you want to handle; not handled events are
  * passed back to OS for further processing. For this example case,
  * only pointer and joystick devices are enabled.
@@ -382,6 +478,29 @@ Java_com_koh_myapplication_MainActivity_nativeFocusCameraOnThreat(JNIEnv *env, j
  * @return true if the event is from a pointer or joystick device,
  *         false for all other input devices.
  */
+/*!
+ * 2026-10-17: key-event filter. GameActivity hands every key to native
+ * code first, and anything this filter accepts is treated as handled there
+ * and never reaches the Java/Kotlin side. Back must reach Kotlin (see
+ * MainActivity's OnBackPressedCallback) so it can close panels or offer to
+ * leave the game, and volume/camera/zoom keys should keep their normal
+ * system behaviour; everything else goes to native as before.
+ */
+bool key_event_filter_func(const GameActivityKeyEvent *keyEvent) {
+    switch (keyEvent->keyCode) {
+        case AKEYCODE_BACK:
+        case AKEYCODE_VOLUME_UP:
+        case AKEYCODE_VOLUME_DOWN:
+        case AKEYCODE_VOLUME_MUTE:
+        case AKEYCODE_CAMERA:
+        case AKEYCODE_ZOOM_IN:
+        case AKEYCODE_ZOOM_OUT:
+            return false;
+        default:
+            return true;
+    }
+}
+
 bool motion_event_filter_func(const GameActivityMotionEvent *motionEvent) {
     auto sourceClass = motionEvent->source & AINPUT_SOURCE_CLASS_MASK;
     return (sourceClass == AINPUT_SOURCE_CLASS_POINTER ||
@@ -402,6 +521,7 @@ void android_main(struct android_app *pApp) {
     // Note that for key inputs, this example uses the default default_key_filter()
     // implemented in android_native_app_glue.c.
     android_app_set_motion_event_filter(pApp, motion_event_filter_func);
+    android_app_set_key_event_filter(pApp, key_event_filter_func);
 
     // Wall-clock bookkeeping for keeping the simulation moving while there's
     // no window (i.e. no Renderer, e.g. minimized) -- Renderer::render()
@@ -454,6 +574,8 @@ void android_main(struct android_app *pApp) {
         // above, for the same reason (neither the render path nor the
         // background-simulation path below should run before this).
         focusCameraOnThreatIfRequested(pApp);
+        invokeAncestorBlessingIfRequested();
+        syncGamePopupsForBackButton(pApp);
 
         // 2026-09-27: keep the King-mood snapshot (see gKingIsSad's doc
         // comment above) current every loop iteration -- cheap (a short
@@ -489,6 +611,15 @@ void android_main(struct android_app *pApp) {
                 gThreatInfoDescription = std::move(threatDescription);
                 gThreatInfoX = threatX;
                 gThreatInfoY = threatY;
+            }
+
+            // 2026-10-17: Achievements screen snapshot (see
+            // gAchievementsMutex's doc comment). A dozen short lines,
+            // trivial to rebuild every iteration like the two above.
+            std::string achievementsSnapshot = gGame->getAchievementsSnapshot();
+            {
+                std::lock_guard<std::mutex> lock(gAchievementsMutex);
+                gAchievementsSnapshot = std::move(achievementsSnapshot);
             }
         }
 

@@ -9,7 +9,6 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.koh.myapplication"
         minSdk = 30
         targetSdk = 37
         versionCode = 1

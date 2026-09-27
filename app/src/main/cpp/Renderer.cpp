@@ -295,6 +295,16 @@ void Renderer::render() {
         if (game_->consumeBuildSoundPending()) {
             playBuildSoundNative();
         }
+        // 2026-10-17: level-up fanfare and achievement chime (ids match
+        // MainActivity.playGameSound()). If both fire on the same frame,
+        // the level-up fanfare wins -- playing both at once is just noise.
+        bool levelUpSound = game_->consumeLevelUpSoundPending();
+        bool achievementSound = game_->consumeAchievementSoundPending();
+        if (levelUpSound) {
+            playGameSoundNative(1);
+        } else if (achievementSound) {
+            playGameSoundNative(2);
+        }
 
         // Axe-on-wood: unlike the build sound above, this needs to *loop*
         // for exactly as long as chopping is actually happening, not fire a
@@ -1305,13 +1315,21 @@ bool Renderer::handleUiTap(float viewX, float viewY) {
         float achievementsCx = statIconX(8, aspect);
         if (viewX >= achievementsCx - hitHalfW && viewX <= achievementsCx + hitHalfW &&
             viewY >= rowY - hitHalfH && viewY <= rowY + hitHalfH) {
-            showAchievementsPopup_ = !showAchievementsPopup_;
-            if (showAchievementsPopup_) {
-                showMarketPopup_ = false;
-                showPersonPopup_ = false;
-                showBuildPopup_ = false;
-                showArmyPopup_ = false;
-            }
+            // 2026-10-17: per the user's "redesign the entire achievements
+            // section, it's not user friendly and not visible" -- the
+            // trophy screen is now a native Android overlay with real,
+            // scrollable text, progress bars and the Fallen Heroes list
+            // (MainActivity.showAchievementsOverlay()), opened through
+            // openAchievementsNative(). The old OpenGL popup
+            // (showAchievementsPopup_ and its draw/hit-test blocks) is no
+            // longer opened from anywhere; it's left in place, unused, for
+            // a later cleanup pass.
+            showAchievementsPopup_ = false;
+            showMarketPopup_ = false;
+            showPersonPopup_ = false;
+            showBuildPopup_ = false;
+            showArmyPopup_ = false;
+            openAchievementsNative();
             return true;
         }
     }
@@ -2482,18 +2500,34 @@ void Renderer::renderHud() {
             // there's no dedicated rank-insignia asset) plus a rank caption
             // and this soldier's own name label.
             if (person->type == EntityType::SOLDIER && person->veteranRank > 0) {
+                // 2026-10-10: the rank caption and soldier name are dark-brown
+                // text (same generator/colour as every other in-popup label)
+                // and used to sit straight on this popup's dark-wood panel,
+                // where they were close to unreadable -- the same problem the
+                // Achievements popup had. Rather than restyle the whole popup,
+                // they now sit on a small white card (modelButtonBg_, the same
+                // white rounded card used for the Achievements background and
+                // the top-banner badges). The whole badge also moved down
+                // 0.04 so the card's top edge clears the Upgrade pill above
+                // (upgrade pill bottom = rowY + rowGapPerson - 0.16 =
+                // rowY + 0.08; card top = rowY - 0.04 + 0.11 = rowY + 0.07),
+                // and the card starts just right of the trophy icon (icon
+                // right edge rowX + 0.10, card left edge rowX + 0.11).
+                const float badgeY = rowY - 0.04f;
+                const float cardX = rowX + 0.32f;
                 if (person->veteranRank >= 2) {
                     shader_->setColor(1.0f, 0.85f, 0.3f, 1.0f); // Elite: brighter gold
                 } else {
                     shader_->setColor(0.85f, 0.65f, 0.25f, 1.0f); // Veteran: bronze/gold
                 }
-                if (modelGoalComplete_ >= 0) drawUiSprite(modelGoalComplete_, rowX, rowY, 0.10f, 0.10f);
+                if (modelGoalComplete_ >= 0) drawUiSprite(modelGoalComplete_, rowX, badgeY, 0.10f, 0.10f);
                 shader_->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+                if (modelButtonBg_ >= 0) drawUiSprite(modelButtonBg_, cardX, badgeY, 0.21f, 0.11f);
                 int rankLabel = person->veteranRank >= 2 ? modelLabelRankElite_ : modelLabelRankVeteran_;
-                if (rankLabel >= 0) drawUiSprite(rankLabel, rowX + 0.24f, rowY + 0.06f, 0.14f, 0.037f);
+                if (rankLabel >= 0) drawUiSprite(rankLabel, cardX, badgeY + 0.05f, 0.14f, 0.037f);
                 int ni = person->nameIndex;
                 if (ni >= 0 && ni < GameLogic::kVeteranNameCount && modelLabelVeteranName_[ni] >= 0) {
-                    drawUiSprite(modelLabelVeteranName_[ni], rowX + 0.24f, rowY - 0.055f, 0.19f, 0.044f);
+                    drawUiSprite(modelLabelVeteranName_[ni], cardX, badgeY - 0.05f, 0.19f, 0.044f);
                 }
             }
         }
@@ -3484,39 +3518,19 @@ void Renderer::createModels() {
     // locked vs. unlocked is conveyed by tint alone (see the popup's draw
     // block), the same "dim = can't/not yet" convention used everywhere
     // else in this file.
-    queueSprite("label_achievements.png", &modelLabelAchievements_);
-    queueSprite("label_ach_first_house.png", &modelLabelAchievement_[(size_t) AchievementId::FIRST_HOUSE]);
-    queueSprite("label_ach_first_farm.png", &modelLabelAchievement_[(size_t) AchievementId::FIRST_FARM]);
-    queueSprite("label_ach_kingdom_complete.png", &modelLabelAchievement_[(size_t) AchievementId::KINGDOM_COMPLETE]);
-    queueSprite("label_ach_monster_hunter.png", &modelLabelAchievement_[(size_t) AchievementId::MONSTER_HUNTER]);
-    queueSprite("label_ach_warlord.png", &modelLabelAchievement_[(size_t) AchievementId::WARLORD]);
-    queueSprite("label_ach_rising_hero.png", &modelLabelAchievement_[(size_t) AchievementId::RISING_HERO]);
-    queueSprite("label_ach_grand_wonder.png", &modelLabelAchievement_[(size_t) AchievementId::GRAND_WONDER]);
-    queueSprite("label_ach_elite_warrior.png", &modelLabelAchievement_[(size_t) AchievementId::ELITE_WARRIOR]);
-    queueSprite("label_ach_grand_palace.png", &modelLabelAchievement_[(size_t) AchievementId::GRAND_PALACE]);
-    queueSprite("label_ach_full_army.png", &modelLabelAchievement_[(size_t) AchievementId::FULL_ARMY]);
+    // 2026-10-17: the old OpenGL Achievements popup is no longer opened (the
+    // screen is now MainActivity.showAchievementsOverlay()), so its 27 text-label
+    // images (label_achievements.png, label_ach_*.png, label_ach_desc_*.png) are
+    // no longer loaded and were deleted from assets/. Their model slots stay -1,
+    // which every draw call in that (unreachable) popup already guards against.
     // 2026-09-27: two new trophies tied to the 25-level ladder (see
     // AchievementId's doc comment in GameLogic.h).
-    queueSprite("label_ach_level_10.png", &modelLabelAchievement_[(size_t) AchievementId::LEVEL_10]);
-    queueSprite("label_ach_level_20.png", &modelLabelAchievement_[(size_t) AchievementId::LEVEL_20]);
 
     // 2026-09-27: one-line description caption per trophy (see
     // modelLabelAchievementDesc_'s doc comment in Renderer.h) -- text taken
     // straight from GameLogic::getAchievementDescription(), baked into a
     // sprite the same way every other label in this file is, since the
     // renderer has no font rendering of its own.
-    queueSprite("label_ach_desc_first_house.png", &modelLabelAchievementDesc_[(size_t) AchievementId::FIRST_HOUSE]);
-    queueSprite("label_ach_desc_first_farm.png", &modelLabelAchievementDesc_[(size_t) AchievementId::FIRST_FARM]);
-    queueSprite("label_ach_desc_kingdom_complete.png", &modelLabelAchievementDesc_[(size_t) AchievementId::KINGDOM_COMPLETE]);
-    queueSprite("label_ach_desc_monster_hunter.png", &modelLabelAchievementDesc_[(size_t) AchievementId::MONSTER_HUNTER]);
-    queueSprite("label_ach_desc_warlord.png", &modelLabelAchievementDesc_[(size_t) AchievementId::WARLORD]);
-    queueSprite("label_ach_desc_rising_hero.png", &modelLabelAchievementDesc_[(size_t) AchievementId::RISING_HERO]);
-    queueSprite("label_ach_desc_grand_wonder.png", &modelLabelAchievementDesc_[(size_t) AchievementId::GRAND_WONDER]);
-    queueSprite("label_ach_desc_elite_warrior.png", &modelLabelAchievementDesc_[(size_t) AchievementId::ELITE_WARRIOR]);
-    queueSprite("label_ach_desc_grand_palace.png", &modelLabelAchievementDesc_[(size_t) AchievementId::GRAND_PALACE]);
-    queueSprite("label_ach_desc_full_army.png", &modelLabelAchievementDesc_[(size_t) AchievementId::FULL_ARMY]);
-    queueSprite("label_ach_desc_level_10.png", &modelLabelAchievementDesc_[(size_t) AchievementId::LEVEL_10]);
-    queueSprite("label_ach_desc_level_20.png", &modelLabelAchievementDesc_[(size_t) AchievementId::LEVEL_20]);
 
     // 2026-09-11: Veterans & Fallen Heroes -- see modelLabelVeteranName_'s
     // doc comment in Renderer.h. One label per name in
@@ -4193,6 +4207,33 @@ void Renderer::playBuildSoundNative() {
     vm->DetachCurrentThread();
 }
 
+void Renderer::playGameSoundNative(int soundId) {
+    // 2026-10-17: same attach/call/detach pattern as playBuildSoundNative()
+    // above, passing which sound to play (see MainActivity.playGameSound()).
+    if (!app_ || !app_->activity || !app_->activity->vm || !app_->activity->javaGameActivity) {
+        return;
+    }
+
+    JavaVM *vm = app_->activity->vm;
+    JNIEnv *env = nullptr;
+    jint attachResult = vm->AttachCurrentThread(&env, nullptr);
+    if (attachResult != JNI_OK || env == nullptr) {
+        return;
+    }
+
+    jobject activityObj = app_->activity->javaGameActivity;
+    jclass activityClass = env->GetObjectClass(activityObj);
+    if (activityClass) {
+        jmethodID method = env->GetMethodID(activityClass, "playGameSound", "(I)V");
+        if (method) {
+            env->CallVoidMethod(activityObj, method, (jint) soundId);
+        }
+        env->DeleteLocalRef(activityClass);
+    }
+
+    vm->DetachCurrentThread();
+}
+
 void Renderer::openSettingsNative() {
     if (!app_ || !app_->activity || !app_->activity->vm || !app_->activity->javaGameActivity) {
         return;
@@ -4209,6 +4250,51 @@ void Renderer::openSettingsNative() {
     jclass activityClass = env->GetObjectClass(activityObj);
     if (activityClass) {
         jmethodID method = env->GetMethodID(activityClass, "openSettings", "()V");
+        if (method) {
+            env->CallVoidMethod(activityObj, method);
+        }
+        env->DeleteLocalRef(activityClass);
+    }
+
+    vm->DetachCurrentThread();
+}
+
+bool Renderer::isAnyPopupOpen() const {
+    // 2026-10-17: see its doc comment in Renderer.h.
+    return showPersonPopup_ || showMarketPopup_ || showBuildPopup_ || showArmyPopup_ ||
+           showAchievementsPopup_ || buildMode_ != BuildMode::NONE;
+}
+
+void Renderer::closeAllPopups() {
+    // 2026-10-17: see its doc comment in Renderer.h -- the same flags
+    // resetUiStateForFactoryReset() clears, minus the camera/scroll/touch
+    // state, which Back shouldn't touch.
+    showPersonPopup_ = false;
+    showMarketPopup_ = false;
+    showBuildPopup_ = false;
+    showArmyPopup_ = false;
+    showAchievementsPopup_ = false;
+    buildMode_ = BuildMode::NONE;
+}
+
+void Renderer::openAchievementsNative() {
+    // 2026-10-17: see its doc comment in Renderer.h -- identical to
+    // openSettingsNative() above apart from the Kotlin method name.
+    if (!app_ || !app_->activity || !app_->activity->vm || !app_->activity->javaGameActivity) {
+        return;
+    }
+
+    JavaVM *vm = app_->activity->vm;
+    JNIEnv *env = nullptr;
+    jint attachResult = vm->AttachCurrentThread(&env, nullptr);
+    if (attachResult != JNI_OK || env == nullptr) {
+        return;
+    }
+
+    jobject activityObj = app_->activity->javaGameActivity;
+    jclass activityClass = env->GetObjectClass(activityObj);
+    if (activityClass) {
+        jmethodID method = env->GetMethodID(activityClass, "openAchievements", "()V");
         if (method) {
             env->CallVoidMethod(activityObj, method);
         }

@@ -8,7 +8,10 @@ import android.app.backup.BackupManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.content.Intent
@@ -24,12 +27,14 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.WindowInsetsController
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -37,6 +42,7 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.annotation.Keep
 import androidx.core.content.edit
 import androidx.core.view.ViewCompat
@@ -117,6 +123,67 @@ class MainActivity : GameActivity() {
         hideSystemUi()
         showSplashScreen()
         initSoundPool()
+        // 2026-10-17: keep the screen on while the game is in the foreground
+        // -- a kingdom builder involves a lot of watching villagers work, and
+        // the phone dimming and locking mid-game was annoying. The flag only
+        // applies while this window is visible.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setupBackButton()
+    }
+
+    // --- Back button (2026-10-17) -------------------------------------------
+    //
+    // Before this, Back did nothing useful: with a panel open it didn't close
+    // it. Now, in order: close the topmost Settings/Achievements overlay;
+    // otherwise close the game's own in-world panel (Market, Build, Army,
+    // unit info, a pending building placement -- see main.cpp's
+    // gNativePopupOpen); otherwise ask before leaving the game. Uses
+    // OnBackPressedDispatcher, which also covers Android's predictive-back
+    // gesture; main.cpp's key_event_filter_func() makes sure the Back key
+    // reaches here instead of being swallowed by native code.
+
+    private external fun nativeIsAnyGamePopupOpen(): Boolean
+    private external fun nativeCloseGamePopups()
+
+    /** Tag on overlays (Settings, Achievements) that Back should close. */
+    private val kClosableOverlayTag = "koh_closable_overlay"
+
+    private fun setupBackButton() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val root = findViewById<ViewGroup>(android.R.id.content)
+                for (i in root.childCount - 1 downTo 0) {
+                    val child = root.getChildAt(i)
+                    if (child.tag == kClosableOverlayTag) {
+                        root.removeView(child)
+                        if (achievementsOverlay === child) achievementsOverlay = null
+                        return
+                    }
+                }
+                val gamePopupOpen = try {
+                    nativeIsAnyGamePopupOpen()
+                } catch (e: Exception) {
+                    false // native side not ready yet
+                }
+                if (gamePopupOpen) {
+                    try {
+                        nativeCloseGamePopups()
+                    } catch (e: Exception) {
+                        // native side not ready -- nothing to close
+                    }
+                    return
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Leave the kingdom?")
+                    .setMessage("Your progress is saved. Your kingdom will be waiting for you.")
+                    .setPositiveButton("Leave") { dialog, _ ->
+                        dialog.dismiss()
+                        finish()
+                    }
+                    .setNegativeButton("Stay", null)
+                    .show()
+            }
+        })
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -241,6 +308,10 @@ class MainActivity : GameActivity() {
     private var soundPool: SoundPool? = null
     private var buildSoundId = 0
     private var buildSoundLoaded = false
+    private var levelUpSoundId = 0
+    private var levelUpSoundLoaded = false
+    private var achievementSoundId = 0
+    private var achievementSoundLoaded = false
 
     private fun initSoundPool() {
         if (soundPool != null) return
@@ -254,8 +325,14 @@ class MainActivity : GameActivity() {
             .build()
         pool.setOnLoadCompleteListener { _, sampleId, status ->
             if (status == 0 && sampleId == buildSoundId) buildSoundLoaded = true
+            if (status == 0 && sampleId == levelUpSoundId) levelUpSoundLoaded = true
+            if (status == 0 && sampleId == achievementSoundId) achievementSoundLoaded = true
         }
         buildSoundId = pool.load(this, R.raw.building_house, 1)
+        // 2026-10-17: level-up fanfare and achievement chime -- both
+        // original sounds generated for this game, so no licensing concerns.
+        levelUpSoundId = pool.load(this, R.raw.level_up, 1)
+        achievementSoundId = pool.load(this, R.raw.achievement_chime, 1)
         soundPool = pool
     }
 
@@ -589,6 +666,25 @@ class MainActivity : GameActivity() {
     }
 
     /**
+     * 2026-10-17: called from native code (Renderer::playGameSoundNative)
+     * for one-shot game sounds: 1 = level-up fanfare, 2 = achievement chime
+     * (see GameLogic::consumeLevelUpSoundPending()/consumeAchievementSoundPending()).
+     * Same volume setting as the other sound effects.
+     */
+    @Keep
+    @Suppress("unused")
+    fun playGameSound(soundId: Int) {
+        val (sampleId, loaded) = when (soundId) {
+            1 -> Pair(levelUpSoundId, levelUpSoundLoaded)
+            2 -> Pair(achievementSoundId, achievementSoundLoaded)
+            else -> Pair(0, false)
+        }
+        if (!loaded) return
+        val volume = musicPrefs.getFloat(KEY_MUSIC_VOLUME, 0.5f)
+        soundPool?.play(sampleId, volume, volume, 2, 0, 1.0f)
+    }
+
+    /**
      * Called from native code (Renderer::openSettingsNative, via JNI) when
      * the right menu's Settings row is tapped (2026-09-08 -- replaced the
      * old standalone Volume row at the same slot). Builds and shows the
@@ -604,6 +700,453 @@ class MainActivity : GameActivity() {
         runOnUiThread {
             showSettingsOverlay()
         }
+    }
+
+    // --- Achievements screen (2026-10-17) -----------------------------------
+    //
+    // Per the user's "redesign the entire achievements section, it's not user
+    // friendly and not visible": the trophy screen is now built from plain
+    // Android views like Settings and the King-info popup, instead of the
+    // OpenGL popup that could only show pre-rendered text images. Real,
+    // readable text; a light parchment panel; one card per trophy with its
+    // icon, name, description and a progress bar; trophies closest to being
+    // earned listed first; and the Fallen Heroes memorial (Call to the
+    // Ancestors) as a proper list at the bottom. Data comes from
+    // GameLogic::getAchievementsSnapshot() via nativeGetAchievementsSnapshot().
+
+    /*! See main.cpp -- returns the snapshot described in GameLogic::getAchievementsSnapshot(). */
+    private external fun nativeGetAchievementsSnapshot(): String
+
+    /*! See main.cpp -- asks the game thread to invoke a fallen hero's blessing. */
+    private external fun nativeInvokeAncestorBlessing(fallenHeroIndex: Int)
+
+    /**
+     * Called from native code (Renderer::openAchievementsNative()) when the
+     * player taps the trophy icon in the top banner. Runs on the native game
+     * thread, so the actual view work is posted to the UI thread.
+     */
+    @Keep
+    @Suppress("unused")
+    fun openAchievements() {
+        runOnUiThread {
+            showAchievementsOverlay()
+        }
+    }
+
+    private data class AchievementRow(
+        val id: Int, val unlocked: Boolean, val progress: Int, val target: Int,
+        val name: String, val description: String
+    )
+
+    private data class FallenHeroRow(val index: Int, val name: String, val rank: Int, val kills: Int)
+
+    /** A simple rounded progress bar, drawn directly so it needs no theme styling. */
+    private class RoundedBarView(
+        context: android.content.Context,
+        private val fraction: Float,
+        private val trackColor: Int,
+        private val fillColor: Int
+    ) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rect = RectF()
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val r = height / 2f
+            paint.color = trackColor
+            rect.set(0f, 0f, width.toFloat(), height.toFloat())
+            canvas.drawRoundRect(rect, r, r, paint)
+            val f = fraction.coerceIn(0f, 1f)
+            if (f > 0f) {
+                paint.color = fillColor
+                rect.set(0f, 0f, maxOf(height.toFloat(), width * f), height.toFloat())
+                canvas.drawRoundRect(rect, r, r, paint)
+            }
+        }
+    }
+
+    // Icon per trophy, indexed by AchievementId (GameLogic.h) -- the same
+    // art the old popup used for each one. A trophy added later without an
+    // entry here falls back to the generic trophy.
+    private val achievementIconAssets = arrayOf(
+        "building_house.png",        // FIRST_HOUSE
+        "farm.png",                  // FIRST_FARM
+        "goal_complete.png",         // KINGDOM_COMPLETE
+        "wolf.png",                  // MONSTER_HUNTER
+        "bear.png",                  // WARLORD
+        "icon_xp.png",               // RISING_HERO
+        "monument_eiffel_tower.png", // GRAND_WONDER
+        "ape_boss_idle.png",         // ELITE_WARRIOR
+        "building_towncenter.png",   // GRAND_PALACE
+        "soldier_idle.png",          // FULL_ARMY
+        "icon_upgrade.png",          // LEVEL_10
+        "elephant.png"               // LEVEL_20
+    )
+
+    private fun loadAssetBitmap(name: String): Bitmap? = try {
+        assets.open(name).use { BitmapFactory.decodeStream(it) }
+    } catch (e: Exception) {
+        null
+    }
+
+    private var achievementsOverlay: View? = null
+
+    private fun showAchievementsOverlay() {
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        achievementsOverlay?.let { root.removeView(it) } // never stack two copies
+        val density = resources.displayMetrics.density
+        fun dp(value: Float): Int = (value * density).toInt()
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+
+        val colorParchment = 0xFFFBF5E6.toInt()
+        val colorGold = 0xFFC9A227.toInt()
+        val colorInk = 0xFF2B1D0E.toInt()
+        val colorInkSoft = 0xFF6B5A44.toInt()
+        val colorSection = 0xFF8A5A00.toInt()
+        val colorCard = 0xFFFFFFFF.toInt()
+        val colorCardStroke = 0xFFE5D8BD.toInt()
+        val colorEarnedBg = 0xFFFFF4D2.toInt()
+        val colorGreen = 0xFF2E7D32.toInt()
+        val colorBarTrack = 0xFFEDE4CF.toInt()
+        val colorBarFill = 0xFFD4A017.toInt()
+
+        // --- Parse the snapshot ---------------------------------------------
+        val raw = try {
+            nativeGetAchievementsSnapshot()
+        } catch (e: Exception) {
+            "" // native side not ready yet -- show the "records" message below instead of crashing
+        }
+        val achievements = mutableListOf<AchievementRow>()
+        val heroes = mutableListOf<FallenHeroRow>()
+        var canBless = false
+        for (line in raw.lines()) {
+            val f = line.split("|")
+            val tag = f.getOrNull(0)
+            if (tag == "A" && f.size >= 7) {
+                val id = f[1].toIntOrNull()
+                if (id != null) {
+                    achievements.add(AchievementRow(id, f[2] == "1", f[3].toIntOrNull() ?: 0,
+                        f[4].toIntOrNull() ?: 1, f[5], f[6]))
+                }
+            } else if (tag == "H" && f.size >= 5) {
+                val index = f[1].toIntOrNull()
+                if (index != null) {
+                    heroes.add(FallenHeroRow(index, f[2], f[3].toIntOrNull() ?: 1, f[4].toIntOrNull() ?: 0))
+                }
+            } else if (tag == "B") {
+                canBless = f.getOrNull(1) == "1"
+            }
+        }
+
+        // --- Overlay + panel ------------------------------------------------
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(0xCC000000.toInt())
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = true
+            isFocusable = true
+        }
+        fun close() {
+            root.removeView(overlay)
+            if (achievementsOverlay === overlay) achievementsOverlay = null
+        }
+        overlay.setOnClickListener { close() } // tap outside the panel closes it
+        applySafeInsetsPadding(overlay)
+
+        val panelWidth = minOf((screenW * 0.90f).toInt(), dp(1000f))
+        val panelHeight = (screenH * 0.92f).toInt()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22f).toFloat()
+                setColor(colorParchment)
+                setStroke(dp(2f), colorGold)
+            }
+            setPadding(dp(22f), dp(16f), dp(22f), dp(16f))
+            isClickable = true // swallow taps so they don't reach the overlay's close handler
+        }
+
+        // Header: trophy, title + "N of M earned", close button.
+        val earnedCount = achievements.count { it.unlocked }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(ImageView(this).apply {
+            setImageBitmap(loadAssetBitmap("goal_complete.png"))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }, LinearLayout.LayoutParams(dp(46f), dp(46f)).apply { marginEnd = dp(12f) })
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(TextView(this).apply {
+            text = "Achievements"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(colorInk)
+        })
+        titleCol.addView(TextView(this).apply {
+            text = if (achievements.isEmpty()) "" else "$earnedCount of ${achievements.size} earned"
+            textSize = 14f
+            setTextColor(colorInkSoft)
+        })
+        header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(TextView(this).apply {
+            text = "×"
+            textSize = 26f
+            gravity = Gravity.CENTER
+            setTextColor(colorInk)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colorBarTrack)
+            }
+            setOnClickListener { close() }
+        }, LinearLayout.LayoutParams(dp(46f), dp(46f)))
+        panel.addView(header, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
+        // Overall progress bar under the header.
+        val overallFraction = if (achievements.isEmpty()) 0f else earnedCount.toFloat() / achievements.size
+        panel.addView(RoundedBarView(this, overallFraction, colorBarTrack, colorBarFill),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(10f)).apply {
+                topMargin = dp(12f)
+                bottomMargin = dp(6f)
+            })
+
+        // --- Scrolling body ---------------------------------------------------
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        fun sectionHeader(text: String): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 15.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(colorSection)
+            setPadding(dp(6f), dp(14f), 0, dp(4f))
+        }
+
+        fun achievementCard(a: AchievementRow): View {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14f).toFloat()
+                    setColor(if (a.unlocked) colorEarnedBg else colorCard)
+                    setStroke(if (a.unlocked) dp(2f) else dp(1f), if (a.unlocked) colorGold else colorCardStroke)
+                }
+            }
+            val iconFrame = FrameLayout(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(if (a.unlocked) 0xFFFFE6A0.toInt() else 0xFFF1EBDD.toInt())
+                }
+            }
+            val icon = ImageView(this).apply {
+                setImageBitmap(loadAssetBitmap(achievementIconAssets.getOrElse(a.id) { "goal_complete.png" }))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                if (!a.unlocked) {
+                    // Locked: shown in grey, still clearly recognisable.
+                    colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+                    alpha = 0.65f
+                }
+            }
+            iconFrame.addView(icon, FrameLayout.LayoutParams(dp(50f), dp(50f), Gravity.CENTER))
+            card.addView(iconFrame, LinearLayout.LayoutParams(dp(64f), dp(64f)))
+
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this).apply {
+                text = a.name
+                textSize = 16.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(colorInk)
+            })
+            col.addView(TextView(this).apply {
+                text = a.description
+                textSize = 13.5f
+                setTextColor(colorInkSoft)
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2f) })
+            if (a.unlocked) {
+                col.addView(TextView(this).apply {
+                    text = "✓ Earned"
+                    textSize = 13.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(colorGreen)
+                }, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6f) })
+            } else {
+                val progressRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val frac = if (a.target > 0) a.progress.toFloat() / a.target else 0f
+                progressRow.addView(RoundedBarView(this, frac, colorBarTrack, colorBarFill),
+                    LinearLayout.LayoutParams(0, dp(9f), 1f))
+                progressRow.addView(TextView(this).apply {
+                    text = "${a.progress} / ${a.target}"
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(colorInk)
+                }, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(10f) })
+                col.addView(progressRow, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8f) })
+            }
+            card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(14f)
+            })
+            return card
+        }
+
+        // Two cards per row (the game is always landscape, so there's room).
+        // MATCH_PARENT height inside a WRAP_CONTENT row makes both cards in a
+        // row the same height even when one description wraps to two lines.
+        fun addGrid(items: List<AchievementRow>) {
+            var i = 0
+            while (i < items.size) {
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                for (k in 0 until 2) {
+                    val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                        setMargins(dp(6f), dp(6f), dp(6f), dp(6f))
+                    }
+                    if (i + k < items.size) row.addView(achievementCard(items[i + k]), lp)
+                    else row.addView(View(this), lp)
+                }
+                content.addView(row, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ))
+                i += 2
+            }
+        }
+
+        if (achievements.isEmpty()) {
+            content.addView(TextView(this).apply {
+                text = "The kingdom's records are still being drawn up -- try again in a moment."
+                textSize = 15f
+                setTextColor(colorInkSoft)
+                setPadding(dp(6f), dp(16f), dp(6f), dp(16f))
+            })
+        } else {
+            // Closest to being earned first, so the screen answers "what
+            // should I go for next?" at a glance.
+            val inProgress = achievements.filter { !it.unlocked }
+                .sortedByDescending { if (it.target > 0) it.progress.toFloat() / it.target else 0f }
+            val earned = achievements.filter { it.unlocked }
+            if (inProgress.isNotEmpty()) {
+                content.addView(sectionHeader("Next to earn"))
+                addGrid(inProgress)
+            }
+            if (earned.isNotEmpty()) {
+                content.addView(sectionHeader("Earned"))
+                addGrid(earned)
+            }
+        }
+
+        // --- Fallen Heroes / Call to the Ancestors ---------------------------
+        content.addView(sectionHeader("Fallen Heroes"))
+        content.addView(TextView(this).apply {
+            text = when {
+                heroes.isEmpty() -> "No heroes have fallen yet. Soldiers who reach Veteran rank and die " +
+                    "in battle are remembered here."
+                canBless -> "Tap a hero to call on their blessing: a gold reward and a stronger army " +
+                    "for a while. Once per day."
+                else -> "You have already called on the ancestors today. Their blessing returns tomorrow."
+            }
+            textSize = 13.5f
+            setTextColor(colorInkSoft)
+            setPadding(dp(6f), 0, dp(6f), dp(6f))
+        })
+        if (heroes.isNotEmpty()) {
+            val heroPortrait = loadAssetBitmap("portrait_foot_soldier.png")
+            val heroRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (h in heroes) {
+                val rankName = if (h.rank >= 2) "Elite" else "Veteran"
+                val heroCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(14f).toFloat()
+                        setColor(colorCard)
+                        setStroke(dp(if (canBless) 2f else 1f), if (canBless) colorGold else colorCardStroke)
+                    }
+                    alpha = if (canBless) 1f else 0.6f
+                    if (canBless) {
+                        isClickable = true
+                        setOnClickListener {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Call on ${h.name}?")
+                                .setMessage("Ask ${h.name} for a blessing: a gold reward and a stronger " +
+                                    "army for a while. You can do this once per day.")
+                                .setPositiveButton("Call on ${h.name}") { dialog, _ ->
+                                    dialog.dismiss()
+                                    try {
+                                        nativeInvokeAncestorBlessing(h.index)
+                                    } catch (e: Exception) {
+                                        // native side not ready -- nothing to fall back to
+                                    }
+                                    close()
+                                }
+                                .setNegativeButton("Cancel", null)
+                                .show()
+                        }
+                    }
+                }
+                heroCard.addView(ImageView(this).apply {
+                    setImageBitmap(heroPortrait)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }, LinearLayout.LayoutParams(dp(56f), dp(56f)))
+                heroCard.addView(TextView(this).apply {
+                    text = h.name
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(colorInk)
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6f) })
+                heroCard.addView(TextView(this).apply {
+                    text = "$rankName · ${h.kills} kills"
+                    textSize = 12.5f
+                    setTextColor(colorInkSoft)
+                    gravity = Gravity.CENTER
+                })
+                heroRow.addView(heroCard, LinearLayout.LayoutParams(dp(150f), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(dp(6f), dp(4f), dp(6f), dp(8f))
+                })
+            }
+            content.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(heroRow)
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+
+        panel.addView(ScrollView(this).apply {
+            addView(content, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+            isVerticalScrollBarEnabled = true
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        overlay.addView(panel, FrameLayout.LayoutParams(panelWidth, panelHeight, Gravity.CENTER))
+        root.addView(overlay)
+        achievementsOverlay = overlay
     }
 
     /**
@@ -1546,6 +2089,33 @@ class MainActivity : GameActivity() {
             setTextColor(0xFFE9EDF5.toInt())
             textSize = 13.5f
             setLineSpacing(dp(2f).toFloat(), 1.05f)
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(18f) })
+
+        // --- Version ------------------------------------------------------
+        // 2026-10-10: the "add the version of the game in the settings
+        // section" request from 2026-09-08, finally done. Read from the
+        // installed package at runtime (versionName/versionCode in
+        // app/build.gradle.kts) rather than BuildConfig, which this project
+        // doesn't generate -- so bumping the numbers in Gradle for a release
+        // is all it takes for this row to follow.
+        val versionText = try {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getPackageInfo(packageName, 0)
+            "${info.versionName ?: "?"} (build ${info.longVersionCode})"
+        } catch (_: Exception) {
+            "Unknown"
+        }
+        scrollContent.addView(sectionLabel("Version"), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(4f) })
+        scrollContent.addView(TextView(this).apply {
+            text = versionText
+            setTextColor(0xFFE9EDF5.toInt())
+            textSize = 14f
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT

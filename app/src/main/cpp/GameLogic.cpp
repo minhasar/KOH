@@ -629,7 +629,6 @@ void GameLogic::updateAchievements() {
         std::snprintf(msg, sizeof(msg), "Achievement unlocked: %s!", getAchievementName(id));
         pushMessage(msg);
         milestoneCelebrationPending_ = true;
-        buildSoundPending_ = true;
     }
 }
 
@@ -671,7 +670,6 @@ const char *GameLogic::getAchievementDescription(AchievementId id) {
         // ladder is now the full 25-level system (see getGoalStage()'s doc
         // comment), not the original 5-stage tutorial this description was
         // written for.
-        case AchievementId::KINGDOM_COMPLETE: return "Reach Level 25 - the kingdom's peak";
         case AchievementId::MONSTER_HUNTER: return "Defeat 10 enemies";
         case AchievementId::WARLORD: return "Defeat 50 enemies";
         case AchievementId::RISING_HERO: return "Reach 1000 XP";
@@ -1272,6 +1270,27 @@ int GameLogic::getArmyHealthPercent() const {
 
 // 2026-09-27: see its doc comment in GameLogic.h. Plain multi-line text --
 // no markup, since this is handed straight to a Kotlin AlertDialog message.
+// 2026-10-17: see its doc comment in GameLogic.h.
+std::string GameLogic::getAchievementsSnapshot() const {
+    std::string out;
+    char line[512];
+    for (int i = 0; i < getAchievementCount(); ++i) {
+        auto id = (AchievementId) i;
+        std::snprintf(line, sizeof(line), "A|%d|%d|%d|%d|%s|%s\n", i, isAchievementUnlocked(id) ? 1 : 0,
+                      getAchievementProgress(id), getAchievementTarget(id), getAchievementName(id),
+                      getAchievementDescription(id));
+        out += line;
+    }
+    for (int i = 0; i < getFallenHeroCount(); ++i) {
+        int ni = getFallenHeroNameIndex(i);
+        const char *name = (ni >= 0 && ni < kVeteranNameCount) ? getVeteranName(ni) : "Unknown Soldier";
+        std::snprintf(line, sizeof(line), "H|%d|%s|%d|%d\n", i, name, getFallenHeroRank(i), getFallenHeroKills(i));
+        out += line;
+    }
+    out += canInvokeAncestorBlessing() ? "B|1\n" : "B|0\n";
+    return out;
+}
+
 std::string GameLogic::getKingdomStatsSummary() const {
     char buf[512];
     int playedMinutesTotal = (int) (totalPlayTimeSeconds_ / 60.0f);
@@ -1804,6 +1823,7 @@ void GameLogic::updateGoalProgress() {
         char levelUpMsg[48];
         snprintf(levelUpMsg, sizeof(levelUpMsg), "Level %d reached!", goalStage_ + 1);
         pushMessage(levelUpMsg);
+        if (!catchingUpSilently_) levelUpSoundPending_ = true; // 2026-10-17: fanfare, see consumeLevelUpSoundPending()
     }
 }
 
@@ -3694,6 +3714,96 @@ void GameLogic::update(float deltaTime) {
                     }
                 }
             }
+        } else if (entity->type == EntityType::ELEPHANT || entity->type == EntityType::BEAR) {
+            // 2026-10-10: elephants and bears used to have no branch here at
+            // all (they fell through to the plain `else` below and just
+            // stood still), so they never threatened anyone -- a soldier
+            // could walk up and kill one for free loot. Now they behave like
+            // a lighter Giant Ape: melee whoever is already within
+            // kCombatRange, otherwise every kElephantBearThreatIntervalSeconds
+            // roll a chance to stalk the nearest villager/soldier within
+            // kElephantBearHuntRadius. A soldier this close still gets
+            // auto-engaged by its own target search in the SOLDIER branch
+            // above (which already includes ELEPHANT/BEAR), and the soldier
+            // side of that fight already applies kElephantAttack/kBearAttack
+            // back to the soldier -- so this side only needs to handle the
+            // animal attacking someone who isn't already fighting it.
+            // Unlike the Giant Ape, a kill doesn't make it withdraw, and it
+            // never raids buildings or steals resources.
+            const bool isBear = entity->type == EntityType::BEAR;
+            const int attack = isBear ? kBearAttack : kElephantAttack;
+            const char *name = isBear ? "bear" : "elephant";
+
+            std::shared_ptr<Entity> victim;
+            float bestVictimDist = kCombatRange;
+            for (const auto &other : entities_) {
+                if (other->type != EntityType::VILLAGER && other->type != EntityType::SOLDIER) continue;
+                float dx = other->position.x - entity->position.x;
+                float dy = other->position.y - entity->position.y;
+                float dist = std::sqrt(dx * dx + dy * dy);
+                if (dist < bestVictimDist) {
+                    bestVictimDist = dist;
+                    victim = other;
+                }
+            }
+
+            if (victim) {
+                entity->isGathering = true;
+                entity->isMoving = false; // stop and fight rather than walk past
+                entity->targetPosition = victim->position;
+                entity->actionTimer += deltaTime;
+                if (entity->actionTimer >= kCombatTickSeconds) {
+                    entity->actionTimer = 0.0f;
+                    victim->health -= attack;
+                    char msg[160];
+                    if (victim->health <= 0) {
+                        idsToRemove.push_back(victim->id);
+                        std::snprintf(msg, sizeof(msg), "A %s killed %s! Keep soldiers near your workers.", name,
+                                      victim->type == EntityType::SOLDIER ? "a soldier" : "an undefended villager");
+                        pushMessage(msg);
+                        entity->alertMessageSent = false;
+                    } else if (!entity->alertMessageSent) {
+                        // Only warn once per engagement -- same guard as the
+                        // WOLF/GIANT_APE branches above.
+                        entity->alertMessageSent = true;
+                        std::snprintf(msg, sizeof(msg), "A %s is attacking your people -- send soldiers to fight it off!",
+                                      name);
+                        pushMessage(msg);
+                    }
+                }
+            } else {
+                entity->isGathering = false;
+                entity->alertMessageSent = false;
+                if (!entity->isMoving) {
+                    entity->actionTimer += deltaTime;
+                    if (entity->actionTimer >= kElephantBearThreatIntervalSeconds) {
+                        entity->actionTimer = 0.0f;
+                        int huntChance = isBear ? kBearHuntChancePercent : kElephantHuntChancePercent;
+                        if ((rand() % 100) < huntChance) {
+                            std::shared_ptr<Entity> prey;
+                            float bestPreyDist = kElephantBearHuntRadius;
+                            for (const auto &other : entities_) {
+                                if (other->type != EntityType::VILLAGER && other->type != EntityType::SOLDIER) continue;
+                                float dx = other->position.x - entity->position.x;
+                                float dy = other->position.y - entity->position.y;
+                                float dist = std::sqrt(dx * dx + dy * dy);
+                                if (dist < bestPreyDist) {
+                                    bestPreyDist = dist;
+                                    prey = other;
+                                }
+                            }
+                            if (prey) {
+                                entity->targetPosition = prey->position;
+                                entity->isMoving = true;
+                                char msg[128];
+                                std::snprintf(msg, sizeof(msg), "A %s is charging toward your people -- keep watch!",
+                                              name);
+                                pushMessage(msg);
+                            }
+                        }
+                    }
+                }
+            }
         } else if (entity->type == EntityType::RAIDER) {
             // A raider that has just walked up to a House/Farm destroys it
             // and steals a cut of current stockpiles, then withdraws --
@@ -4136,6 +4246,18 @@ bool GameLogic::consumeFoodAlertPending() {
 bool GameLogic::consumeBuildSoundPending() {
     bool pending = buildSoundPending_;
     buildSoundPending_ = false;
+    return pending;
+}
+
+bool GameLogic::consumeLevelUpSoundPending() {
+    bool pending = levelUpSoundPending_;
+    levelUpSoundPending_ = false;
+    return pending;
+}
+
+bool GameLogic::consumeAchievementSoundPending() {
+    bool pending = achievementSoundPending_;
+    achievementSoundPending_ = false;
     return pending;
 }
 

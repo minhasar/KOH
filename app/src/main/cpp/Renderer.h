@@ -68,6 +68,19 @@ public:
      */
     void focusCameraOn(float gameX, float gameY);
 
+    /*!
+     * 2026-10-17: for the Android Back button (see main.cpp's
+     * gNativePopupOpen / MainActivity's back handler). True while any of the
+     * game's own in-world panels is open (person/upgrade, Market, Build,
+     * Army, the old Achievements popup) or a House/Farm/Monument placement
+     * is in progress -- i.e. while Back should mean "close this" rather
+     * than "leave the game".
+     */
+    bool isAnyPopupOpen() const;
+
+    /*! 2026-10-17: closes every panel isAnyPopupOpen() checks and cancels a pending placement. */
+    void closeAllPopups();
+
 private:
     /*!
      * Performs necessary OpenGL initialization. Customize this if you want to change your EGL
@@ -1128,6 +1141,9 @@ private:
      */
     void playBuildSoundNative();
 
+    /*! 2026-10-17: plays a one-shot game sound through Kotlin: 1 = level-up fanfare, 2 = achievement chime. */
+    void playGameSoundNative(int soundId);
+
     /*!
      * 2026-09-08: calls MainActivity.openSettings() via JNI -- the right
      * menu's Settings row (replacing the old standalone Volume row, case 9;
@@ -1146,6 +1162,14 @@ private:
      * call/detach pattern.
      */
     void openSettingsNative();
+
+    /*!
+     * 2026-10-17: opens the redesigned Achievements screen, which is now a
+     * native Android overlay (MainActivity.openAchievements() ->
+     * showAchievementsOverlay()) with real text instead of the old OpenGL
+     * popup. Same attach/call/detach pattern as openSettingsNative().
+     */
+    void openAchievementsNative();
 };
 
 #endif //ANDROIDGLINVESTIGATIONS_RENDERER_H

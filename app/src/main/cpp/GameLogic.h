@@ -489,6 +489,17 @@ public:
     bool consumeBuildSoundPending();
 
     /*!
+     * 2026-10-17: one-shot "a special sound should play" signals, polled
+     * by the renderer once per frame like consumeBuildSoundPending() --
+     * a short fanfare when the kingdom reaches a new level, and a chime when
+     * an achievement is earned (which previously reused the build sound).
+     * Not raised during offline catch-up, so reopening the app doesn't
+     * start with a burst of sounds for things that happened while away.
+     */
+    bool consumeLevelUpSoundPending();
+    bool consumeAchievementSoundPending();
+
+    /*!
      * True for as long as at least one villager is actively chopping wood
      * right now -- unlike consumeBuildSoundPending()'s one-shot pending
      * flag, this is a live query the renderer polls every frame to start/
@@ -778,6 +789,21 @@ public:
      * hasNearbyThreat()/isFoodShortage() above.
      */
     std::string getKingdomStatsSummary() const;
+
+    /*!
+     * 2026-10-17: everything the redesigned Achievements screen needs, as
+     * one plain-text snapshot -- the screen is now a native Android overlay
+     * (see MainActivity.showAchievementsOverlay()) with real text, instead
+     * of the OpenGL popup the user found hard to read. Built here for the
+     * same reason as getKingdomStatsSummary() above (this file is the one
+     * the sandbox can compile-check), read on the native game thread and
+     * handed to Kotlin through main.cpp. One record per line, fields
+     * separated by '|' (no name or description ever contains '|'):
+     *   A|id|unlocked(0/1)|progress|target|name|description
+     *   H|fallenHeroIndex|name|veteranRank|kills
+     *   B|canInvokeAncestorBlessing(0/1)
+     */
+    std::string getAchievementsSnapshot() const;
 
     // 2026-09-08 bugfix: moved here from the private section -- Renderer
     // needs this directly now (the palace's Summon bell and its
@@ -1466,6 +1492,20 @@ private:
     static constexpr int kElephantBearSpawnChancePercent = 20;
     static constexpr int kMaxElephants = 1;
     static constexpr int kMaxBears = 1;
+    // 2026-10-10: elephants and bears now actually go on the attack (see
+    // update()'s ELEPHANT/BEAR branch) instead of standing still until a
+    // soldier walks up to them -- the gap flagged in the 2026-09-08 code
+    // audit. Same "every N seconds, roll a chance to stalk the nearest
+    // villager/soldier within a radius" shape as the WOLF/GIANT_APE
+    // branches. The bear is the aggressive one (higher hunt chance, matching
+    // its higher attack); the elephant is more placid but still dangerous
+    // if you wander too close. Neither raids buildings or steals resources
+    // -- that stays the raider's and Giant Ape's job, so these remain a
+    // "don't send workers out alone" threat rather than a base-raid one.
+    static constexpr float kElephantBearThreatIntervalSeconds = 25.0f;
+    static constexpr int kElephantHuntChancePercent = 25;
+    static constexpr int kBearHuntChancePercent = 45;
+    static constexpr float kElephantBearHuntRadius = 9.0f;
 
     // Rock/stone clutter: purely decorative map dressing ("just for fun" --
     // no gameplay effect beyond being visually there and clearable). Not
@@ -1691,6 +1731,8 @@ private:
     float loginMessageGraceRemaining_ = kLoginMessageGraceSeconds;
 
     bool buildSoundPending_ = false;
+    bool levelUpSoundPending_ = false;      // see consumeLevelUpSoundPending()
+    bool achievementSoundPending_ = false;  // see consumeAchievementSoundPending()
     bool pendingCampConquest_ = false;
     float pendingCampX_ = 0.0f;
     float pendingCampY_ = 0.0f;
