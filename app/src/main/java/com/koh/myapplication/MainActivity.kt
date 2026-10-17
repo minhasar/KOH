@@ -840,6 +840,7 @@ class MainActivity : GameActivity() {
 
         // --- Overlay + panel ------------------------------------------------
         val overlay = FrameLayout(this).apply {
+            tag = kClosableOverlayTag // 2026-10-17: Back closes it (see setupBackButton())
             setBackgroundColor(0xCC000000.toInt())
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1933,6 +1934,7 @@ class MainActivity : GameActivity() {
         val screenH = resources.displayMetrics.heightPixels
 
         val overlay = FrameLayout(this).apply {
+            tag = kClosableOverlayTag // 2026-10-17: Back closes it (see setupBackButton())
             setBackgroundColor(0xAA000000.toInt())
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
