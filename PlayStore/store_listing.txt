@@ -1,0 +1,63 @@
+KINGDOM OF HEAVEN -- Google Play store listing
+================================================
+
+APP NAME (max 30 characters)
+Kingdom of Heaven
+
+SHORT DESCRIPTION (max 80 characters)
+Grow a medieval kingdom: gather, build, train an army and protect your King.
+
+FULL DESCRIPTION (max 4000 characters)
+Start with a single villager and a royal palace. Turn them into a thriving medieval kingdom.
+
+Kingdom of Heaven is a relaxed real-time kingdom builder. Your peasants chop wood, mine gold and farm food while you decide what to build next, who to train, and when to march out and fight.
+
+GATHER AND BUILD
+• Send villagers to forests, gold mines and farms, or let them share the work automatically
+• Raise houses and farms, then upgrade them as your kingdom grows
+• Upgrade your palace, and build the Eiffel Tower as a grand wonder
+• Trade wood, gold and food at the market
+
+RAISE YOUR ARMY
+• Train foot soldiers, archers and samurai cavalry
+• Upgrade soldiers through five levels, and evolve your strongest into a mighty King Kong
+• Battle-hardened soldiers become named Veterans and Elites
+• Honour your Fallen Heroes, and call on your ancestors for a blessing in hard times
+
+DEFEND YOUR LANDS
+• Wolves stalk your workers, raiders come for your treasury, and rival camps grow stronger the longer you leave them
+• Elephants, bears and a fearsome Giant Ape roam the wilds
+• Wounded soldiers retreat to the palace to heal
+• Tap your King to see what's troubling him, and jump straight to the danger
+
+A KINGDOM THAT KEEPS GROWING
+• 25 levels to climb, each with its own goal
+• 12 achievements to earn
+• Your kingdom keeps going while you're away, and your progress is saved automatically
+
+PLAY YOUR WAY
+• Plays fully offline -- no internet connection needed
+• No ads, no in-app purchases
+• No account and no personal data collected
+
+Your King is waiting. Long may he reign!
+
+APP CATEGORY
+Game > Strategy
+
+TAGS (pick up to 5 in Play Console)
+Strategy, Simulation, Casual, Offline, Single player
+
+CONTACT EMAIL
+maximozzilla@gmail.com
+
+GRAPHICS
+App icon (512 x 512):        app/src/main/ic_launcher-playstore.png
+Feature graphic (1024 x 500): PlayStore/feature_graphic_1024x500.png
+Phone screenshots:            take at least 2 in-game (landscape), see note below
+
+SCREENSHOT TIPS
+Take them on your phone in the middle of a good-looking game: a busy kingdom
+with many villagers working, an army fighting a camp or the Giant Ape, the
+Achievements popup, and the King's info popup. Play needs 2 to 8 phone
+screenshots, PNG or JPEG, each side between 320 and 3840 pixels.
