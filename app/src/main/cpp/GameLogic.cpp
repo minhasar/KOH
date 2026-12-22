@@ -1,4 +1,10 @@
 #include "GameLogic.h"
+#include "UaeMapData.h"
+#include <queue>
+
+namespace {
+unsigned int tileHash(int x, int y); // UAE map, defined below
+}
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
@@ -25,8 +31,8 @@ constexpr float kMoveDecelerationRadius = 0.35f; // tiles
 
 // Roughly matches the original fixed-map density (10 wood + 5 gold out of a
 // 20x20 = 400 tile map): ~2.5% wood, ~1.25% gold, rest grass.
-constexpr int kWoodChancePercent = 3;
-constexpr int kGoldChancePercent = 1;
+// (Uniform kWoodChancePercent/kGoldChancePercent replaced by per-terrain
+// densities in ensureGenerated() for the UAE map, 2026-11-28.)
 
 constexpr float kHouseBuildSeconds = 6.0f;
 constexpr float kFarmBuildSeconds = 6.0f;
@@ -95,11 +101,25 @@ void GameLogic::ensureGenerated(int x, int y) {
     }
 
     Tile tile;
-    int roll = rand() % 100;
-    if (roll < kGoldChancePercent) {
+    // 2026-11-28 (UAE map): resources follow the land -- date palms in the
+    // oases, mangroves on sheltered shores, pearl beds along the coast, copper in
+    // the Hajar mountains, the odd ghaf tree or outcrop in open desert, nothing
+    // on salt flats or water. Per-mille chances; a hash (not rand()) keeps the
+    // same tile the same across reloads.
+    int woodPerMille = 0, goldPerMille = 0;
+    switch (getTerrain(x, y)) {
+        case TerrainType::DESERT:   woodPerMille = 12;  goldPerMille = 4;  break;
+        case TerrainType::COAST:    woodPerMille = 15;  goldPerMille = 150; break; // pearls
+        case TerrainType::OASIS:    woodPerMille = 330; goldPerMille = 0;  break; // date palms
+        case TerrainType::MANGROVE: woodPerMille = 450; goldPerMille = 0;  break;
+        case TerrainType::MOUNTAIN: woodPerMille = 0;   goldPerMille = 45; break; // copper
+        default: break; // SEA, BORDER, SABKHA: barren
+    }
+    int roll = (int) (tileHash(x, y) % 1000u);
+    if (roll < goldPerMille) {
         tile.type = TileType::GOLD;
         tile.charges = kGoldCharges;
-    } else if (roll < kGoldChancePercent + kWoodChancePercent) {
+    } else if (roll < goldPerMille + woodPerMille) {
         tile.type = TileType::WOOD;
         tile.charges = kWoodCharges;
     } else {
@@ -126,6 +146,436 @@ GameLogic::Tile &GameLogic::tileAt(int x, int y) {
     return tiles_[tileKey(x, y)];
 }
 
+// ---- UAE map (2026-11-28) ----------------------------------------------------
+namespace {
+// Decoded once from the RLE table in UaeMapData.h: one TerrainType code per tile,
+// row-major from the south-west corner.
+const std::vector<unsigned char> &uaeTerrain() {
+    static const std::vector<unsigned char> grid = [] {
+        std::vector<unsigned char> g;
+        g.reserve((size_t) UaeMap::kWidth * UaeMap::kHeight);
+        for (int i = 0; i + 1 < UaeMap::kRleLength; i += 2) {
+            g.insert(g.end(), UaeMap::kRle[i], UaeMap::kRle[i + 1]);
+        }
+        g.resize((size_t) UaeMap::kWidth * UaeMap::kHeight, (unsigned char) TerrainType::SEA);
+        return g;
+    }();
+    return grid;
+}
+
+bool terrainWalkable(unsigned char t) {
+    return t != (unsigned char) TerrainType::SEA && t != (unsigned char) TerrainType::BORDER;
+}
+
+// 4-connected land areas, so A* (which never cuts corners) agrees with it.
+const std::vector<int> &uaeComponents() {
+    static const std::vector<int> comp = [] {
+        const auto &g = uaeTerrain();
+        const int w = UaeMap::kWidth, h = UaeMap::kHeight;
+        std::vector<int> c(g.size(), -1);
+        std::vector<int> stack;
+        int next = 0;
+        for (int i = 0; i < (int) g.size(); ++i) {
+            if (c[i] != -1 || !terrainWalkable(g[i])) continue;
+            c[i] = next;
+            stack.push_back(i);
+            while (!stack.empty()) {
+                int k = stack.back();
+                stack.pop_back();
+                int kx = k % w, ky = k / w;
+                const int nx[4] = {kx + 1, kx - 1, kx, kx};
+                const int ny[4] = {ky, ky, ky + 1, ky - 1};
+                for (int n = 0; n < 4; ++n) {
+                    if (nx[n] < 0 || ny[n] < 0 || nx[n] >= w || ny[n] >= h) continue;
+                    int j = ny[n] * w + nx[n];
+                    if (c[j] == -1 && terrainWalkable(g[j])) {
+                        c[j] = next;
+                        stack.push_back(j);
+                    }
+                }
+            }
+            ++next;
+        }
+        return c;
+    }();
+    return comp;
+}
+
+// Cheap deterministic per-tile hash, so the same tile always gets the same
+// resource -- the map looks identical after a reload (tiles aren't saved).
+unsigned int tileHash(int x, int y) {
+    unsigned int h = (unsigned int) x * 73856093u ^ (unsigned int) y * 19349663u;
+    h ^= h >> 13;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15;
+    return h;
+}
+}  // namespace
+
+bool GameLogic::mapIndexFor(int x, int y, int &outIndex) const {
+    // The palace starts at (originX_, originY_), which is central Abu Dhabi on the map.
+    int col = x - (int) std::lround(originX_) + UaeMap::kStartCol;
+    int row = y - (int) std::lround(originY_) + UaeMap::kStartRow;
+    if (col < 0 || row < 0 || col >= UaeMap::kWidth || row >= UaeMap::kHeight) return false;
+    outIndex = row * UaeMap::kWidth + col;
+    return true;
+}
+
+TerrainType GameLogic::getTerrain(int x, int y) const {
+    int idx;
+    if (!mapIndexFor(x, y, idx)) return TerrainType::SEA;
+    return (TerrainType) uaeTerrain()[idx];
+}
+
+bool GameLogic::isWalkableTile(int x, int y) const {
+    return terrainWalkable((unsigned char) getTerrain(x, y));
+}
+
+bool GameLogic::isBuildableTerrain(int x, int y) const {
+    TerrainType t = getTerrain(x, y);
+    return t == TerrainType::DESERT || t == TerrainType::COAST || t == TerrainType::OASIS;
+}
+
+int GameLogic::getLandComponent(int x, int y) const {
+    int idx;
+    if (!mapIndexFor(x, y, idx)) return -1;
+    return uaeComponents()[idx];
+}
+
+bool GameLogic::isLineWalkable(float ax, float ay, float bx, float by) const {
+    float dx = bx - ax, dy = by - ay;
+    float dist = std::sqrt(dx * dx + dy * dy);
+    int steps = std::max(1, (int) std::ceil(dist / 0.25f));
+    for (int i = 0; i <= steps; ++i) {
+        float t = (float) i / steps;
+        if (!isWalkableTile((int) std::lround(ax + dx * t), (int) std::lround(ay + dy * t))) return false;
+    }
+    return true;
+}
+
+bool GameLogic::planRoute(Vector2f from, Vector2f to, std::vector<Vector2f> &outRoute) const {
+    outRoute.clear();
+    int sx = (int) std::lround(from.x), sy = (int) std::lround(from.y);
+    int gx = (int) std::lround(to.x), gy = (int) std::lround(to.y);
+    auto nearestWalkable = [&](int &x, int &y, int comp) {
+        if (isWalkableTile(x, y) && (comp < 0 || getLandComponent(x, y) == comp)) return true;
+        for (int r = 1; r <= 3; ++r) {
+            for (int dy = -r; dy <= r; ++dy) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                    if (isWalkableTile(x + dx, y + dy) &&
+                        (comp < 0 || getLandComponent(x + dx, y + dy) == comp)) {
+                        x += dx;
+                        y += dy;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    if (!nearestWalkable(sx, sy, -1)) return false;
+    int comp = getLandComponent(sx, sy);
+    bool goalMoved = !(isWalkableTile(gx, gy) && getLandComponent(gx, gy) == comp);
+    if (!nearestWalkable(gx, gy, comp)) return false; // different island / unreachable
+
+    constexpr int kMargin = 30;
+    int minX = std::min(sx, gx) - kMargin, maxX = std::max(sx, gx) + kMargin;
+    int minY = std::min(sy, gy) - kMargin, maxY = std::max(sy, gy) + kMargin;
+    int w = maxX - minX + 1, hgt = maxY - minY + 1;
+    if ((long) w * hgt > 400L * 400L) return false; // too far to plan in one go
+
+    std::vector<float> cost((size_t) w * hgt, 1e30f);
+    std::vector<int> parent((size_t) w * hgt, -1);
+    std::vector<char> walk((size_t) w * hgt, 0);
+    for (int y = 0; y < hgt; ++y)
+        for (int x = 0; x < w; ++x)
+            walk[(size_t) y * w + x] = isWalkableTile(minX + x, minY + y) ? 1 : 0;
+
+    auto idx = [&](int x, int y) { return (y - minY) * w + (x - minX); };
+    auto heur = [&](int x, int y) {
+        int ax = std::abs(x - gx), ay = std::abs(y - gy);
+        return (float) std::max(ax, ay) + 0.4142f * (float) std::min(ax, ay);
+    };
+    using Node = std::pair<float, int>;
+    std::priority_queue<Node, std::vector<Node>, std::greater<Node>> open;
+    int start = idx(sx, sy), goal = idx(gx, gy);
+    cost[start] = 0.0f;
+    open.push({heur(sx, sy), start});
+    int expanded = 0;
+    bool found = false;
+    while (!open.empty() && expanded < 60000) {
+        Node n = open.top();
+        open.pop();
+        int k = n.second;
+        int kx = k % w + minX, ky = k / w + minY;
+        if (n.first - heur(kx, ky) > cost[k] + 1e-3f) continue; // stale entry
+        if (k == goal) { found = true; break; }
+        ++expanded;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (!dx && !dy) continue;
+                int nx = kx + dx, ny = ky + dy;
+                if (nx < minX || ny < minY || nx > maxX || ny > maxY) continue;
+                int j = idx(nx, ny);
+                if (!walk[j]) continue;
+                if (dx && dy && (!walk[idx(kx + dx, ky)] || !walk[idx(kx, ky + dy)])) continue; // no corner cutting
+                float nc = cost[k] + ((dx && dy) ? 1.4142f : 1.0f);
+                if (nc < cost[j]) {
+                    cost[j] = nc;
+                    parent[j] = k;
+                    open.push({nc + heur(nx, ny), j});
+                }
+            }
+        }
+    }
+    if (!found) return false;
+
+    std::vector<Vector2f> tilesPath;
+    for (int k = goal; k != -1; k = parent[k]) {
+        tilesPath.push_back({(float) (k % w + minX), (float) (k / w + minY)});
+    }
+    std::reverse(tilesPath.begin(), tilesPath.end());
+
+    // String-pull: keep only the waypoints needed to stay on land.
+    Vector2f at = from;
+    size_t i = 0;
+    while (i < tilesPath.size()) {
+        size_t far = i;
+        for (size_t j = tilesPath.size(); j-- > i;) {
+            if (isLineWalkable(at.x, at.y, tilesPath[j].x, tilesPath[j].y)) { far = j; break; }
+        }
+        at = tilesPath[far];
+        outRoute.push_back(at);
+        i = far + 1;
+    }
+    // The last waypoint is the goal tile itself; drop it when the real target is
+    // there (the final leg walks to the exact targetPosition), keep it when the
+    // goal had to be moved onto land.
+    if (!goalMoved && !outRoute.empty()) outRoute.pop_back();
+    return true;
+}
+
+void GameLogic::updateRouteFor(Entity &e) {
+    float dx = e.targetPosition.x - e.routeTarget.x;
+    float dy = e.targetPosition.y - e.routeTarget.y;
+    bool targetChanged = dx * dx + dy * dy > 1.0f;
+    if (e.routePlanned && !targetChanged) return;
+    if (targetChanged) e.routeForcedReplans = 0;
+    e.routePlanned = true;
+    e.routeTarget = e.targetPosition;
+    e.route.clear();
+    if (isLineWalkable(e.position.x, e.position.y, e.targetPosition.x, e.targetPosition.y)) return;
+    planRoute(e.position, e.targetPosition, e.route);
+}
+
+void GameLogic::moveRespectingTerrain(Entity &e, float stepX, float stepY) {
+    float nx = e.position.x + stepX, ny = e.position.y + stepY;
+    if (isWalkableTile((int) std::lround(nx), (int) std::lround(ny))) {
+        e.position.x = nx;
+        e.position.y = ny;
+    } else if (isWalkableTile((int) std::lround(nx), (int) std::lround(e.position.y))) {
+        e.position.x = nx; // slide along the shore
+    } else if (isWalkableTile((int) std::lround(e.position.x), (int) std::lround(ny))) {
+        e.position.y = ny;
+    } else if (e.route.empty() && e.routeForcedReplans < 3) {
+        // Walked into water with no plan (e.g. a straight line that only just
+        // clipped the coast) -- plan one now; capped so an unreachable target
+        // can't trigger A* every frame.
+        ++e.routeForcedReplans;
+        e.routePlanned = false;
+    }
+}
+
+void GameLogic::relocateEntitiesOntoLand() {
+    // Saves from before the UAE map have buildings/units placed on the old
+    // random map; anything now standing in the sea or on a border is moved to
+    // the nearest valid spot so the game stays playable.
+    for (auto &e : entities_) {
+        bool isBuilding = e->type == EntityType::TOWN_CENTER || e->type == EntityType::HOUSE ||
+                          e->type == EntityType::FARM || e->type == EntityType::MONUMENT ||
+                          e->type == EntityType::ENEMY_CAMP || e->type == EntityType::OUTPOST;
+        int tx = (int) std::lround(e->position.x), ty = (int) std::lround(e->position.y);
+        auto ok = [&](int x, int y) {
+            if (!isBuildable(x, y, e->type)) return false;
+            return true;
+        };
+        auto okUnit = [&](int x, int y) { return isWalkableTile(x, y); };
+        bool fine = isBuilding ? (isBuildableTerrain(tx, ty) && isBuildableTerrain(tx + 1, ty) &&
+                                  isBuildableTerrain(tx - 1, ty) && isBuildableTerrain(tx, ty + 1) &&
+                                  isBuildableTerrain(tx, ty - 1))
+                               : okUnit(tx, ty);
+        if (fine) continue;
+        bool moved = false;
+        // Search around the entity first, then (for anything that wandered far
+        // out over what is now open sea) around the palace.
+        float palaceX = originX_, palaceY = originY_;
+        getTownCenterPosition(palaceX, palaceY);
+        for (int pass = 0; pass < 2 && !moved; ++pass) {
+        if (pass == 1) {
+            tx = (int) std::lround(palaceX);
+            ty = (int) std::lround(palaceY);
+        }
+        for (int r = 1; r <= 40 && !moved; ++r) {
+            for (int dy = -r; dy <= r && !moved; ++dy) {
+                for (int dx = -r; dx <= r && !moved; ++dx) {
+                    if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                    int x = tx + dx, y = ty + dy;
+                    if (isBuilding ? ok(x, y) : okUnit(x, y)) {
+                        e->position = {(float) x, (float) y};
+                        e->targetPosition = e->position;
+                        e->isMoving = false;
+                        moved = true;
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+// -----------------------------------------------------------------------------
+
+// ---- 2026-11-28: uniting the emirates ---------------------------------------
+namespace {
+struct RegionDef {
+    const char *name;
+    int col, row;      // map tile of the town (UaeMapData.h)
+    int campLevel;     // strength of the raider camp guarding it
+    const char *bonus;
+    int unlockStage;   // goal stage (0-based) from which raiders hold it and it can be claimed
+};
+const RegionDef kRegionDefs[GameLogic::kRegionCount] = {
+    {"Dubai", UaeMap::kDubaiCol, UaeMap::kDubaiRow, 3, "Market trades give 50% more", 15},
+    {"Sharjah", UaeMap::kSharjahCol, UaeMap::kSharjahRow, 3, "+5 villager housing", 15},
+    {"Ajman", UaeMap::kAjmanCol, UaeMap::kAjmanRow, 3, "+5 villager housing", 15},
+    {"Umm Al Quwain", UaeMap::kUmmAlQuwainCol, UaeMap::kUmmAlQuwainRow, 4, "Pearl beds give +2 gold per dive", 15},
+    {"Ras Al Khaimah", UaeMap::kRasAlKhaimahCol, UaeMap::kRasAlKhaimahRow, 5, "+1 gold from every pearl or copper tick", 20},
+    {"Fujairah", UaeMap::kFujairahCol, UaeMap::kFujairahRow, 5, "+1 gold from every pearl or copper tick", 20},
+    {"Al Ain", UaeMap::kAlAinCol, UaeMap::kAlAinRow, 4, "Wounded soldiers heal twice as fast", 10},
+    {"Liwa", UaeMap::kLiwaCol, UaeMap::kLiwaRow, 4, "Farms grow 50% more food", 10},
+};
+}  // namespace
+
+void GameLogic::initRegions() {
+    // Find, for each region, the nearest spot to the real town that a camp
+    // (3x3 open ground) fits on and that the army can walk to from the palace.
+    int home = getLandComponent((int) std::lround(originX_), (int) std::lround(originY_));
+    for (int r = 0; r < kRegionCount; ++r) {
+        regionHeld_[r] = false;
+        int cx = kRegionDefs[r].col - UaeMap::kStartCol + (int) std::lround(originX_);
+        int cy = kRegionDefs[r].row - UaeMap::kStartRow + (int) std::lround(originY_);
+        bool found = false;
+        for (int rad = 0; rad <= 30 && !found; ++rad) {
+            for (int dy = -rad; dy <= rad && !found; ++dy) {
+                for (int dx = -rad; dx <= rad && !found; ++dx) {
+                    if (std::max(std::abs(dx), std::abs(dy)) != rad) continue;
+                    int tx = cx + dx, ty = cy + dy;
+                    if (getLandComponent(tx, ty) != home) continue;
+                    if (!isBuildable(tx, ty, EntityType::ENEMY_CAMP)) continue;
+                    regionX_[r] = (float) tx;
+                    regionY_[r] = (float) ty;
+                    found = true;
+                }
+            }
+        }
+        if (!found) { // shouldn't happen on the UAE map; fall back to the town tile itself
+            regionX_[r] = (float) cx;
+            regionY_[r] = (float) cy;
+        }
+        regionCampId_[r] = -1; // the camp appears when the story reaches it (updateRegions())
+    }
+}
+
+void GameLogic::updateRegions() {
+    // Raiders seize a region when the story reaches its era: Al Ain and Liwa
+    // in Part 3 (Level 11), the coastal emirates in Part 4 (Level 16), Ras Al
+    // Khaimah and Fujairah in Part 5 (Level 21).
+    for (int r = 0; r < kRegionCount; ++r) {
+        if (regionHeld_[r] || regionCampId_[r] >= 0 || goalStage_ < kRegionDefs[r].unlockStage) continue;
+        spawnRegionCamp(r);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "Raiders have seized %s. Win it for your union -- see Emirates on the story card.",
+                      kRegionDefs[r].name);
+        pushMessage(msg);
+    }
+}
+
+void GameLogic::spawnRegionCamp(int r) {
+    int level = kRegionDefs[r].campLevel;
+    spawnEntity(EntityType::ENEMY_CAMP, regionX_[r], regionY_[r]);
+    auto &camp = entities_.back();
+    camp->regionId = r;
+    camp->level = level;
+    // A fortified stronghold: 4x a wild camp of the same level, so uniting the
+    // emirates is a campaign (several waves for the far ones), not a sweep.
+    camp->health = (kCampHealth + kCampHealthPerLevelUp * (level - 1)) * 4;
+    regionCampId_[r] = camp->id;
+}
+
+void GameLogic::claimRegion(int r) {
+    if (r < 0 || r >= kRegionCount || regionHeld_[r]) return;
+    regionHeld_[r] = true;
+    regionCampId_[r] = -1;
+    spawnEntity(EntityType::OUTPOST, regionX_[r], regionY_[r]);
+    xp_ += 50;
+    pushFx(FxType::BUILT, regionX_[r], regionY_[r], 0);
+    char msg[200];
+    if (r < kEmirateRegionCount) {
+        std::snprintf(msg, sizeof(msg), "%s has joined your union! %s.", kRegionDefs[r].name, kRegionDefs[r].bonus);
+    } else {
+        std::snprintf(msg, sizeof(msg), "The %s oasis is yours! %s.", kRegionDefs[r].name, kRegionDefs[r].bonus);
+    }
+    pushMessage(msg);
+    if (r < kEmirateRegionCount && getEmiratesHeld() == 1 + kEmirateRegionCount) {
+        pushMessage("All seven emirates stand united!");
+    }
+}
+
+int GameLogic::getEmiratesHeld() const {
+    int held = 1; // Abu Dhabi
+    for (int r = 0; r < kEmirateRegionCount; ++r) {
+        if (regionHeld_[r]) held++;
+    }
+    return held;
+}
+
+int GameLogic::regionGoldBonus(int tx, int ty) const {
+    int bonus = 0;
+    if (regionHeld_[4]) bonus += 1; // Ras Al Khaimah
+    if (regionHeld_[5]) bonus += 1; // Fujairah
+    if (regionHeld_[3] && getTerrain(tx, ty) == TerrainType::COAST) bonus += 2; // Umm Al Quwain: pearls
+    return bonus;
+}
+
+std::string GameLogic::getRegionsSnapshot() const {
+    // "U|<emirates held>|7" then one "R|id|held|name|bonus|x|y|campLevel|isEmirate|unlockLevel|campPresent" per region.
+    std::string s = "U|" + std::to_string(getEmiratesHeld()) + "|" + std::to_string(1 + kEmirateRegionCount) + "\n";
+    char line[256];
+    for (int r = 0; r < kRegionCount; ++r) {
+        std::snprintf(line, sizeof(line), "R|%d|%d|%s|%s|%.1f|%.1f|%d|%d|%d|%d\n", r, regionHeld_[r] ? 1 : 0,
+                      kRegionDefs[r].name, kRegionDefs[r].bonus, regionX_[r], regionY_[r],
+                      kRegionDefs[r].campLevel, r < kEmirateRegionCount ? 1 : 0,
+                      kRegionDefs[r].unlockStage + 1, regionCampId_[r] >= 0 ? 1 : 0);
+        s += line;
+    }
+    return s;
+}
+
+void GameLogic::sendArmyToRegion(int r) {
+    if (r < 0 || r >= kRegionCount || regionHeld_[r]) return;
+    auto camp = findEntity(regionCampId_[r]);
+    if (!camp) return;
+    if (selectAllSoldiers() <= 0) {
+        pushMessage("You have no soldiers to send. Hire some from the Army menu first.");
+        return;
+    }
+    handleTap(camp->position.x, camp->position.y); // same as tapping the camp with the army selected
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "Your army marches on %s!", kRegionDefs[r].name);
+    pushMessage(msg);
+}
+// -----------------------------------------------------------------------------
+
 TileType GameLogic::getTileType(int x, int y) const {
     auto it = tiles_.find(tileKey(x, y));
     return it != tiles_.end() ? it->second.type : TileType::GRASS;
@@ -147,6 +597,7 @@ float GameLogic::getFootprintRadius(EntityType type) const {
         case EntityType::HOUSE: return 1.0f;
         case EntityType::FARM: return 1.1f;
         case EntityType::MONUMENT: return 1.1f;
+        case EntityType::OUTPOST: return 1.0f;
         case EntityType::ENEMY_CAMP: return 0.9f;
         case EntityType::GIANT_APE: return 0.9f;
         case EntityType::ELEPHANT: return 0.75f;
@@ -165,6 +616,18 @@ float GameLogic::getFootprintRadius(EntityType type) const {
 
 bool GameLogic::isBuildable(int x, int y, EntityType placingType) const {
     if (getTileType(x, y) != TileType::GRASS) {
+        return false;
+    }
+    // UAE map: buildings need open ground under their whole footprint;
+    // anything else (wildlife, raiders, chickens) just needs walkable land.
+    bool isBuilding = placingType == EntityType::TOWN_CENTER || placingType == EntityType::HOUSE ||
+                      placingType == EntityType::FARM || placingType == EntityType::MONUMENT ||
+                      placingType == EntityType::ENEMY_CAMP || placingType == EntityType::OUTPOST;
+    if (isBuilding) {
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+                if (!isBuildableTerrain(x + dx, y + dy)) return false;
+    } else if (!isWalkableTile(x, y)) {
         return false;
     }
     float placingRadius = getFootprintRadius(placingType);
@@ -247,6 +710,7 @@ GameLogic::GameLogic(int width, int height) {
     // Generate the starting neighborhood up front so the view isn't empty
     // the moment the game opens.
     ensureExploredAround(originX_, originY_, kInitialExploreRadius);
+    initRegions(); // 2026-11-28: raider camps guarding the other emirates
 }
 
 void GameLogic::spawnEntity(EntityType type, float x, float y) {
@@ -301,36 +765,98 @@ int GameLogic::getMonumentFoodCost(MonumentType type) const {
 }
 
 bool GameLogic::canAffordMonument(MonumentType type) const {
-    int woodCost, goldCost, foodCost;
-    getMonumentCost(type, woodCost, goldCost, foodCost);
-    return wood_ >= woodCost && gold_ >= goldCost && food_ >= foodCost;
+    // 2026-11-28 (economy fix): only the deposit is needed to start, and one
+    // Monument at a time is paid off.
+    if (isMonumentUnderway()) return false;
+    return wood_ >= getMonumentDepositWood(type) && gold_ >= getMonumentDepositGold(type) &&
+           food_ >= getMonumentDepositFood(type);
+}
+
+bool GameLogic::isMonumentUnderway() const {
+    for (const auto &e : entities_) {
+        if (e->type == EntityType::MONUMENT && e->isUnderConstruction) return true;
+    }
+    return false;
+}
+
+int GameLogic::getMonumentDepositWood(MonumentType type) const {
+    return (int) std::lround(getMonumentWoodCost(type) * kMonumentDepositFrac);
+}
+
+int GameLogic::getMonumentDepositGold(MonumentType type) const {
+    return (int) std::lround(getMonumentGoldCost(type) * kMonumentDepositFrac);
+}
+
+int GameLogic::getMonumentDepositFood(MonumentType type) const {
+    return (int) std::lround(getMonumentFoodCost(type) * kMonumentDepositFrac);
+}
+
+void GameLogic::payIntoMonument(Entity &m, float deltaTime) {
+    // Pays up to kMonumentPayPerSecond of each resource per second into the
+    // monument, never taking a stock below kMonumentPayReserve, and shows the
+    // payment as the construction progress bar.
+    m.monumentPayCarry += kMonumentPayPerSecond * deltaTime;
+    int allowance = (int) m.monumentPayCarry;
+    if (allowance > 0) {
+        m.monumentPayCarry -= (float) allowance;
+        auto pay = [&](int &stock, int &due) {
+            int spare = std::max(0, stock - kMonumentPayReserve);
+            int amount = std::min(std::min(allowance, spare), due);
+            stock -= amount;
+            due -= amount;
+        };
+        pay(wood_, m.monumentDueWood);
+        pay(gold_, m.monumentDueGold);
+        pay(food_, m.monumentDueFood);
+    }
+    int remaining = m.monumentDueWood + m.monumentDueGold + m.monumentDueFood;
+    float paidFrac = m.monumentDueTotal > 0 ? 1.0f - (float) remaining / (float) m.monumentDueTotal : 1.0f;
+    m.constructionDuration = kMonumentBuildSeconds;
+    m.constructionTimeRemaining = kMonumentBuildSeconds * (1.0f - paidFrac);
+    int step = (int) (paidFrac * 4.0f);
+    if (remaining > 0 && step > m.monumentMilestone && step < 4) {
+        m.monumentMilestone = step;
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "The Wind Tower is %d%% paid for and rising.", step * 25);
+        pushMessage(msg);
+    }
+    if (remaining <= 0) {
+        m.monumentDueTotal = 0;
+        m.monumentMilestone = 4;
+        m.isUnderConstruction = false;
+        pushFx(FxType::BUILT, m.position.x, m.position.y, 0);
+        m.constructionTimeRemaining = 0.0f;
+        xp_ += 25;
+        pushMessage("The Wind Tower is complete! It will stand for generations.");
+        if (!catchingUpSilently_) buildSoundPending_ = true;
+    }
 }
 
 bool GameLogic::trySellWood() {
     if (wood_ < kSellWoodAmount) return false;
     wood_ -= kSellWoodAmount;
-    gold_ += kSellWoodGoldYield;
+    gold_ += getSellWoodGoldYield();
     return true;
 }
 
 bool GameLogic::trySellFood() {
     if (food_ < kSellFoodAmount) return false;
     food_ -= kSellFoodAmount;
-    gold_ += kSellFoodGoldYield;
+    gold_ += getSellFoodGoldYield();
     return true;
 }
 
 bool GameLogic::tryBuyWood() {
     if (gold_ < kBuyGoldCost) return false;
     gold_ -= kBuyGoldCost;
-    wood_ += kBuyWoodYield;
+    wood_ += getBuyWoodYield();
     return true;
 }
 
 bool GameLogic::tryBuyFood() {
     if (gold_ < kBuyGoldCost) return false;
     gold_ -= kBuyGoldCost;
-    food_ += kBuyFoodYield;
+    food_ += getBuyFoodYield();
     return true;
 }
 
@@ -359,7 +885,7 @@ bool GameLogic::canHireWorker() const {
     for (const auto &entity : entities_) {
         if (entity->type == EntityType::VILLAGER) villagerCount++;
     }
-    if (villagerCount >= kMaxVillagers) return false;
+    if (villagerCount >= getMaxVillagers()) return false;
     // Each completed House houses villagers based on its own level -- need
     // more room (more houses, or upgraded ones) before hiring past that,
     // not just gold.
@@ -407,15 +933,24 @@ bool GameLogic::tryBuildMonument(MonumentType type, float x, float y) {
     }
     int woodCost, goldCost, foodCost;
     getMonumentCost(type, woodCost, goldCost, foodCost);
-    wood_ -= woodCost;
-    gold_ -= goldCost;
-    food_ -= foodCost;
+    // 2026-11-28 (economy fix): pay the deposit now, the rest in instalments.
+    int depositWood = getMonumentDepositWood(type);
+    int depositGold = getMonumentDepositGold(type);
+    int depositFood = getMonumentDepositFood(type);
+    wood_ -= depositWood;
+    gold_ -= depositGold;
+    food_ -= depositFood;
     spawnEntity(EntityType::MONUMENT, (float) tx, (float) ty);
     auto &monument = entities_.back();
     monument->monumentType = type;
     monument->isUnderConstruction = true;
     monument->constructionDuration = kMonumentBuildSeconds;
     monument->constructionTimeRemaining = kMonumentBuildSeconds;
+    monument->monumentDueWood = std::max(0, woodCost - depositWood);
+    monument->monumentDueGold = std::max(0, goldCost - depositGold);
+    monument->monumentDueFood = std::max(0, foodCost - depositFood);
+    monument->monumentDueTotal = monument->monumentDueWood + monument->monumentDueGold + monument->monumentDueFood;
+    pushMessage("Foundations laid! The rest is paid in instalments as your stores fill, and the tower rises as it's paid.");
     buildSoundPending_ = true;
     return true;
 }
@@ -674,7 +1209,7 @@ const char *GameLogic::getAchievementDescription(AchievementId id) {
         case AchievementId::WARLORD: return "Defeat 50 enemies";
         case AchievementId::RISING_HERO: return "Reach 1000 XP";
         case AchievementId::GRAND_WONDER: return "Build a Monument";
-        case AchievementId::ELITE_WARRIOR: return "Evolve a soldier to King Kong";
+        case AchievementId::ELITE_WARRIOR: return "Evolve a soldier to Champion";
         case AchievementId::GRAND_PALACE: return "Upgrade the Palace to max level";
         case AchievementId::FULL_ARMY: return "Reach the maximum soldier count";
         case AchievementId::LEVEL_10: return "Reach Level 10 of 25";
@@ -800,13 +1335,14 @@ bool GameLogic::tryHireSoldier(SoldierType type) {
 
 void GameLogic::trySpawnAt(EntityType type, float minDist, float maxDist, int startingHealth,
                             float speedOverride) {
-    constexpr int kAttempts = 8;
+    constexpr int kAttempts = 24; // UAE map: many random spots near Abu Dhabi are sea
     for (int i = 0; i < kAttempts; ++i) {
         float angle = (float) (rand() % 360) * 3.14159265f / 180.0f;
         float dist = minDist + (float) (rand() % 1000) / 1000.0f * (maxDist - minDist);
         int tx = (int) std::lround(originX_ + std::cos(angle) * dist);
         int ty = (int) std::lround(originY_ + std::sin(angle) * dist);
         if (!isBuildable(tx, ty, type)) continue;
+        if (getLandComponent(tx, ty) != getLandComponent((int) std::lround(originX_), (int) std::lround(originY_))) continue;
         spawnEntity(type, (float) tx, (float) ty);
         entities_.back()->health = startingHealth;
         if (speedOverride >= 0.0f) entities_.back()->speed = speedOverride;
@@ -873,6 +1409,7 @@ void GameLogic::trySpawnCampGuard(const std::shared_ptr<Entity> &camp) {
 void GameLogic::updateCampGrowth(float deltaTime) {
     for (auto &entity : entities_) {
         if (entity->type != EntityType::ENEMY_CAMP) continue;
+        if (entity->regionId >= 0) continue; // emirate guard camps keep their strength
         if (entity->level >= kCampMaxLevel) continue; // fully grown, nothing more to do
 
         entity->actionTimer += deltaTime;
@@ -922,7 +1459,7 @@ void GameLogic::updateSpawns(float deltaTime) {
         switch (entity->type) {
             case EntityType::SHEEP: sheepCount++; break;
             case EntityType::WOLF: wolfCount++; break;
-            case EntityType::ENEMY_CAMP: campCount++; break;
+            case EntityType::ENEMY_CAMP: if (entity->regionId < 0) campCount++; break; // region camps are separate
             case EntityType::RAIDER: raiderCount++; break;
             case EntityType::GIANT_APE: apeBossCount++; break;
             case EntityType::ELEPHANT: elephantCount++; break;
@@ -1046,7 +1583,7 @@ void GameLogic::updateSpawns(float deltaTime) {
             apeBossSpawnTimer_ = 0.0f;
             if ((rand() % 100) < kApeBossSpawnChancePercent) {
                 trySpawnAt(EntityType::GIANT_APE, kApeBossMinDist, kApeBossMaxDist, kApeBossHealth);
-                pushMessage("A giant ape has been sighted in the wilds -- send your strongest soldiers!");
+                pushMessage("A desert ghoul has been sighted in the dunes -- send your strongest soldiers!");
             }
         }
 
@@ -1060,7 +1597,9 @@ void GameLogic::updateSpawns(float deltaTime) {
         // flood of attacks). Still respects each type's unlock gate and
         // on-map cap so this can never summon a raider/ape before it's
         // otherwise allowed to exist, or past the normal population limit.
-        bool isWealthy = gold_ >= kWealthAttackThreshold || wood_ >= kWealthAttackThreshold ||
+        // 2026-11-28 (economy fix): wood is plentiful and regrows, so it needs a
+        // much bigger pile (3x) before it counts as "riches" worth raiding.
+        bool isWealthy = gold_ >= kWealthAttackThreshold || wood_ >= kWealthAttackThreshold * 3.0f ||
                           food_ >= kWealthAttackThreshold;
         if (isWealthy && raiderUnlocked && hasRaidTargets && raiderCount < kMaxRaiders &&
             wealthRaiderCooldownRemaining_ <= 0.0f) {
@@ -1071,7 +1610,7 @@ void GameLogic::updateSpawns(float deltaTime) {
         if (isWealthy && apeUnlocked && apeBossCount < kMaxApeBosses && wealthApeCooldownRemaining_ <= 0.0f) {
             wealthApeCooldownRemaining_ = kWealthAttackCooldownSeconds;
             trySpawnAt(EntityType::GIANT_APE, kApeBossMinDist, kApeBossMaxDist, kApeBossHealth);
-            pushMessage("Word of your riches has drawn a giant ape out of the wilds!");
+            pushMessage("Word of your riches has drawn a desert ghoul out of the dunes!");
         }
 
         // Elephant and bear: same rarity/independent-roll pattern as the
@@ -1082,7 +1621,7 @@ void GameLogic::updateSpawns(float deltaTime) {
             if ((rand() % 100) < kElephantBearSpawnChancePercent) {
                 trySpawnAt(EntityType::ELEPHANT, kElephantBearMinDist, kElephantBearMaxDist,
                            kElephantHealth);
-                pushMessage("A wild elephant has been sighted -- it hits hard, send soldiers together.");
+                pushMessage("A raging camel bull has been sighted -- it hits hard, send soldiers together.");
             }
         }
         if (elephantBearUnlocked && bearSpawnTimer_ >= kElephantBearSpawnIntervalSeconds &&
@@ -1090,7 +1629,7 @@ void GameLogic::updateSpawns(float deltaTime) {
             bearSpawnTimer_ = 0.0f;
             if ((rand() % 100) < kElephantBearSpawnChancePercent) {
                 trySpawnAt(EntityType::BEAR, kElephantBearMinDist, kElephantBearMaxDist, kBearHealth);
-                pushMessage("A wild bear has been sighted -- it hits hard, send soldiers together.");
+                pushMessage("A striped hyena has been sighted -- it bites hard, send soldiers together.");
             }
         }
     }
@@ -1118,6 +1657,26 @@ std::shared_ptr<Entity> GameLogic::findEntityNear(float x, float y, float maxDis
     return best;
 }
 
+// A resource tile under (or hugging) a building can never be stood on -- the
+// unit-vs-building overlap push keeps villagers out of every footprint. Teamwork
+// used to pick such a tile as "nearest" and walk at it forever (about 1 in 5
+// new maps had a tree or gold under the palace, leaving the first villager stuck).
+bool GameLogic::isTileCoveredByBuilding(int tx, int ty) const {
+    float unitRadius = getFootprintRadius(EntityType::VILLAGER);
+    for (const auto &e : entities_) {
+        if (e->type != EntityType::TOWN_CENTER && e->type != EntityType::HOUSE &&
+            e->type != EntityType::FARM && e->type != EntityType::MONUMENT &&
+            e->type != EntityType::ENEMY_CAMP && e->type != EntityType::OUTPOST) {
+            continue;
+        }
+        float dx = e->position.x - (float) tx;
+        float dy = e->position.y - (float) ty;
+        float minDist = getFootprintRadius(e->type) + unitRadius + kUnitBuildingOverlapMargin;
+        if (dx * dx + dy * dy < minDist * minDist) return true;
+    }
+    return false;
+}
+
 bool GameLogic::findNearestResourceTile(float fromX, float fromY, int maxRadius,
                                          float &outX, float &outY, int taskFilter) const {
     int cx = (int) std::lround(fromX);
@@ -1143,7 +1702,8 @@ bool GameLogic::findNearestResourceTile(float fromX, float fromY, int maxRadius,
                 // primary path, for ungrouped villagers now.
                 else typeMatches = (it->second.type == TileType::WOOD ||
                                      it->second.type == TileType::GOLD);
-                if (typeMatches && it->second.charges > 0) {
+                if (typeMatches && it->second.charges > 0 && !isTileCoveredByBuilding(tx, ty) &&
+                    getLandComponent(tx, ty) == getLandComponent(cx, cy)) {
                     outX = (float) tx;
                     outY = (float) ty;
                     return true;
@@ -1227,13 +1787,13 @@ bool GameLogic::getNearbyThreatInfo(std::string &outDescription, float &outX, fl
             outDescription = "An enemy camp is threatening your kingdom!";
             break;
         case EntityType::GIANT_APE:
-            outDescription = "A Giant Ape is rampaging near your kingdom!";
+            outDescription = "A Desert Ghoul is rampaging near your kingdom!";
             break;
         case EntityType::ELEPHANT:
-            outDescription = "An Elephant is rampaging near your kingdom!";
+            outDescription = "A raging camel bull is loose near your kingdom!";
             break;
         case EntityType::BEAR:
-            outDescription = "A Bear is prowling near your kingdom!";
+            outDescription = "A striped hyena is prowling near your kingdom!";
             break;
         default:
             outDescription = "A threat is near your kingdom!";
@@ -1668,7 +2228,7 @@ bool GameLogic::tryUpgradeEntity(int entityId) {
                 case SoldierType::CAVALIER:
                 default:
                     entity->soldierType = SoldierType::KING_KONG;
-                    pushMessage("A veteran Cavalier has transformed into a mighty King Kong!");
+                    pushMessage("A veteran Cavalier has risen to become a mighty Champion!");
                     break;
             }
         }
@@ -1757,18 +2317,7 @@ int GameLogic::getGoalProgress() const {
         case 21: return (hasDefeatedElephant_ ? 1 : 0) + (hasDefeatedBear_ ? 1 : 0);
         case 22: return std::min(countLiveMonuments(), kLevel23SecondMonuments);
         case 23: return std::min(countSoldiersAtTier(SoldierType::KING_KONG), kLevel24KingKongSoldiers);
-        case 24: {
-            // Capstone: how many of the 4 finale requirements are currently
-            // true at once (not sticky -- e.g. demolishing a Monument back
-            // below 3 would drop this until rebuilt, same as every other
-            // live-checked stage above).
-            int components = 0;
-            if (countLiveMonuments() >= kLevel25FinaleMonuments) components++;
-            if (getTownCenterLevel() >= kMaxUpgradeLevel) components++;
-            if (getSoldierCount() >= kMaxSoldiers) components++;
-            if (totalKills_ >= kLevel25FinaleKills) components++;
-            return components;
-        }
+        case 24: return getEmiratesHeld(); // 2026-11-28: the Union -- all seven emirates
         default: return 1;
     }
 }
@@ -1799,9 +2348,16 @@ int GameLogic::getGoalTarget() const {
         case 21: return 2;
         case 22: return kLevel23SecondMonuments;
         case 23: return kLevel24KingKongSoldiers;
-        case 24: return 4; // the 4 finale components tallied in getGoalProgress()'s case 24
+        case 24: return 1 + kEmirateRegionCount; // Abu Dhabi + the six other emirates
         default: return 1;
     }
+}
+
+bool GameLogic::consumeStoryPending(int &outStage) {
+    if (catchingUpSilently_ || goalStage_ <= storyShownStage_) return false;
+    storyShownStage_ = goalStage_; // levels passed while away are skipped; the Chronicle can still page back to them
+    outStage = goalStage_;
+    return true;
 }
 
 void GameLogic::updateGoalProgress() {
@@ -1941,6 +2497,30 @@ void GameLogic::saveToFile(const std::string &path) const {
     // "ANC" above, so this doesn't bump kSaveFormatVersion either.
     out << "BST " << (hasDefeatedGiantApe_ ? 1 : 0) << ' ' << (hasDefeatedElephant_ ? 1 : 0)
         << ' ' << (hasDefeatedBear_ ? 1 : 0) << '\n';
+    // 2026-11-28: UAE story -- which Chronicle chapter was last shown.
+    // Optional trailing tag like the ones above (no version bump).
+    out << "STY " << storyShownStage_ << '\n';
+    // 2026-11-28 (emirates): "RGN <count>" then per region: held campId x y.
+    out << "RGN " << kRegionCount;
+    for (int r = 0; r < kRegionCount; ++r) {
+        out << ' ' << (regionHeld_[r] ? 1 : 0) << ' ' << regionCampId_[r] << ' ' << regionX_[r] << ' ' << regionY_[r];
+    }
+    out << '\n';
+    // 2026-11-28 (economy fix): instalment state of unfinished monuments --
+    // "MDU <count>" then, per monument, id dueWood dueGold dueFood dueTotal milestone.
+    {
+        int unfinished = 0;
+        for (const auto &e : entities_) {
+            if (e->type == EntityType::MONUMENT && e->monumentDueTotal > 0) unfinished++;
+        }
+        out << "MDU " << unfinished;
+        for (const auto &e : entities_) {
+            if (e->type != EntityType::MONUMENT || e->monumentDueTotal <= 0) continue;
+            out << ' ' << e->id << ' ' << e->monumentDueWood << ' ' << e->monumentDueGold << ' '
+                << e->monumentDueFood << ' ' << e->monumentDueTotal << ' ' << e->monumentMilestone;
+        }
+        out << '\n';
+    }
 
     out.close();
     if (out.fail()) return; // the old save (if any) is untouched -- just leave it in place
@@ -2050,7 +2630,10 @@ bool GameLogic::loadFromFile(const std::string &path) {
         if (monumentTypeInt < 0 || monumentTypeInt > 5) return false;
         bool dropRemovedMonument = false;
         if (typeInt == (int) EntityType::MONUMENT) {
-            if (monumentTypeInt == 2) {
+            // 2026-11-28 bugfix: EIFFEL_TOWER is saved as 0 since the 2026-09-09
+            // trim, but only the legacy 2 was accepted here -- so every monument
+            // built since then vanished on the next load. Accept both.
+            if (monumentTypeInt == 2 || monumentTypeInt == (int) MonumentType::EIFFEL_TOWER) {
                 monumentTypeInt = (int) MonumentType::EIFFEL_TOWER; // old EIFFEL_TOWER position -> new one
             } else {
                 dropRemovedMonument = true; // a removed wonder type -- see comment above
@@ -2135,6 +2718,15 @@ bool GameLogic::loadFromFile(const std::string &path) {
     bool loadedDefeatedGiantApe = false;
     bool loadedDefeatedElephant = false;
     bool loadedDefeatedBear = false;
+    bool haveStoryShown = false;
+    int loadedStoryShownStage = -1;
+    bool haveRegions = false;
+    int loadedRegionHeld[kRegionCount] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int loadedRegionCamp[kRegionCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    float loadedRegionX[kRegionCount] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float loadedRegionY[kRegionCount] = {0, 0, 0, 0, 0, 0, 0, 0};
+    struct MonumentDues { int id, wood, gold, food, total, milestone; };
+    std::vector<MonumentDues> loadedMonumentDues;
 
     std::string trailingTag;
     while (in >> trailingTag) {
@@ -2194,6 +2786,33 @@ bool GameLogic::loadFromFile(const std::string &path) {
             loadedDefeatedElephant = elephant != 0;
             loadedDefeatedBear = bear != 0;
             haveBeastFlags = true;
+        } else if (trailingTag == "MDU") {
+            int count = 0;
+            in >> count;
+            if (!in || count < 0 || count > 1000) break;
+            bool ok = true;
+            for (int i = 0; i < count; ++i) {
+                MonumentDues d{};
+                in >> d.id >> d.wood >> d.gold >> d.food >> d.total >> d.milestone;
+                if (!in) { ok = false; break; }
+                loadedMonumentDues.push_back(d);
+            }
+            if (!ok) { loadedMonumentDues.clear(); break; }
+        } else if (trailingTag == "RGN") {
+            int count = 0;
+            in >> count;
+            if (!in || count != kRegionCount) break;
+            bool ok = true;
+            for (int r = 0; r < kRegionCount && ok; ++r) {
+                in >> loadedRegionHeld[r] >> loadedRegionCamp[r] >> loadedRegionX[r] >> loadedRegionY[r];
+                if (!in) ok = false;
+            }
+            if (!ok) break;
+            haveRegions = true;
+        } else if (trailingTag == "STY") {
+            in >> loadedStoryShownStage;
+            if (!in) { haveStoryShown = false; break; }
+            haveStoryShown = true;
         } else {
             break;
         }
@@ -2289,6 +2908,21 @@ bool GameLogic::loadFromFile(const std::string &path) {
     // the single stage each gates, and only until it's cleared, so an old
     // save simply re-asks for that one fight if the player happens to still
     // be sitting exactly on stage 20 or 21.
+    // 2026-11-28: a save from before the UAE story has no "STY" tag -- show
+    // the player's current chapter once, so they meet the story where they are.
+    storyShownStage_ = haveStoryShown ? loadedStoryShownStage : goalStage_ - 1;
+
+    // 2026-11-28 (economy fix): restore what unfinished monuments still owe.
+    for (const auto &d : loadedMonumentDues) {
+        auto m = findEntity(d.id);
+        if (!m || m->type != EntityType::MONUMENT || !m->isUnderConstruction) continue;
+        m->monumentDueWood = std::max(0, d.wood);
+        m->monumentDueGold = std::max(0, d.gold);
+        m->monumentDueFood = std::max(0, d.food);
+        m->monumentDueTotal = std::max(0, d.total);
+        m->monumentMilestone = d.milestone;
+    }
+
     if (haveBeastFlags) {
         hasDefeatedGiantApe_ = loadedDefeatedGiantApe;
         hasDefeatedElephant_ = loadedDefeatedElephant;
@@ -2302,6 +2936,26 @@ bool GameLogic::loadFromFile(const std::string &path) {
     // consequence is a previously-thinned patch of forest can look fresh
     // again after a reload; deliberately accepted rather than adding a
     // second, much larger (per-tile) section to the save format for it.
+    relocateEntitiesOntoLand(); // saves made before the UAE map
+
+    // 2026-11-28 (emirates): restore the regions, or set them up for a save
+    // from before this feature (or one that lost the tag).
+    if (haveRegions) {
+        for (int r = 0; r < kRegionCount; ++r) {
+            regionHeld_[r] = loadedRegionHeld[r] != 0;
+            regionX_[r] = loadedRegionX[r];
+            regionY_[r] = loadedRegionY[r];
+            regionCampId_[r] = -1;
+            if (regionHeld_[r]) continue;
+            auto camp = findEntity(loadedRegionCamp[r]);
+            if (camp && camp->type == EntityType::ENEMY_CAMP) {
+                camp->regionId = r;
+                regionCampId_[r] = camp->id;
+            } // else: updateRegions() re-creates it once its era is reached
+        }
+    } else {
+        initRegions();
+    }
     for (const auto &e : entities_) {
         ensureExploredAround(e->position.x, e->position.y, kExploreRadius);
     }
@@ -2544,10 +3198,15 @@ void GameLogic::update(float deltaTime) {
         ensureExploredAround(entity->position.x, entity->position.y, kExploreRadius);
 
         if (entity->isUnderConstruction) {
+            if (entity->type == EntityType::MONUMENT && entity->monumentDueTotal > 0) {
+                payIntoMonument(*entity, deltaTime); // economy fix: rises as it's paid
+                continue;
+            }
             entity->constructionTimeRemaining -= deltaTime;
             if (entity->constructionTimeRemaining <= 0.0f) {
                 entity->constructionTimeRemaining = 0.0f;
                 entity->isUnderConstruction = false;
+                pushFx(FxType::BUILT, entity->position.x, entity->position.y, 0);
                 xp_ += (entity->type == EntityType::HOUSE) ? 20 : 25; // house / farm completed
             }
             continue; // buildings under construction don't move, gather, or farm yet
@@ -2561,7 +3220,10 @@ void GameLogic::update(float deltaTime) {
                     // An upgraded farm yields more food per harvest (each
                     // level adds another kFarmFoodYield's worth), same
                     // pattern as a villager's level-based speed bonus.
-                    food_ += kFarmFoodYield * entity->level;
+                    int harvest = kFarmFoodYield * entity->level;
+                    if (regionHeld_[7]) harvest = harvest * 3 / 2; // Liwa
+                    food_ += harvest;
+                    pushFx(FxType::FOOD, entity->position.x, entity->position.y, harvest);
                     xp_ += 3;
                 }
             }
@@ -2607,6 +3269,7 @@ void GameLogic::update(float deltaTime) {
                                                         (1.0f + kPalaceHealRateBonusPerLevel *
                                                                         (float) (palaceLevel - 1))
                                               : 0.0f;
+                if (regionHeld_[6]) regenRate *= 2.0f; // Al Ain
 
                 if (regenRate > 0.0f) {
                     // 2026-09-08 bugfix: accumulate the fractional regen
@@ -2639,6 +3302,10 @@ void GameLogic::update(float deltaTime) {
         }
 
         if (!entity->isMoving) {
+            if (entity->routePlanned) { // UAE map: next move plans afresh
+                entity->route.clear();
+                entity->routePlanned = false;
+            }
             // Reset so the *next* move always ramps up from a standstill
             // instead of resuming at whatever speed a previous move ended at.
             entity->currentSpeedFrac = 0.0f;
@@ -2653,8 +3320,21 @@ void GameLogic::update(float deltaTime) {
             // Each upgrade level moves a villager noticeably faster.
             float effectiveSpeed = entity->speed *
                     (entity->type == EntityType::VILLAGER ? (1.0f + 0.15f * (entity->level - 1)) : 1.0f);
-            float dx = entity->targetPosition.x - entity->position.x;
-            float dy = entity->targetPosition.y - entity->position.y;
+            // UAE map: walk the planned waypoints (around water) before the final leg.
+            updateRouteFor(*entity);
+            while (!entity->route.empty()) {
+                float wx = entity->route.front().x - entity->position.x;
+                float wy = entity->route.front().y - entity->position.y;
+                if (wx * wx + wy * wy > 0.35f * 0.35f) break;
+                entity->route.erase(entity->route.begin());
+                entity->stuckCheckDistance = -1.0f;
+                entity->stuckTimer = 0.0f;
+                entity->stuckStrikes = 0;
+            }
+            bool onFinalLeg = entity->route.empty();
+            Vector2f moveTo = onFinalLeg ? entity->targetPosition : entity->route.front();
+            float dx = moveTo.x - entity->position.x;
+            float dy = moveTo.y - entity->position.y;
             float distance = std::sqrt(dx * dx + dy * dy);
 
             entity->isGathering = false;
@@ -2681,7 +3361,7 @@ void GameLogic::update(float deltaTime) {
                                     kUnitBuildingOverlapMargin + 0.05f;
             }
 
-            if (distance < arrivalThreshold) {
+            if (onFinalLeg && distance < arrivalThreshold) {
                 // Only snap all the way onto the target for the ordinary
                 // (small) threshold -- the widened heal-retreat threshold
                 // above is itself the stopping point, so snapping to the
@@ -2750,13 +3430,24 @@ void GameLogic::update(float deltaTime) {
                 // floor keeps the unit from crawling asymptotically forever
                 // as distance shrinks -- it always covers the last stretch
                 // at at least a quarter speed, so it reliably arrives.
-                float decelFrac = std::min(1.0f, distance / kMoveDecelerationRadius);
+                float decelFrac = onFinalLeg ? std::min(1.0f, distance / kMoveDecelerationRadius) : 1.0f;
                 float speedFrac = entity->currentSpeedFrac * std::max(0.25f, decelFrac);
 
                 // Frame-rate independent movement: scale by deltaTime so units
                 // move at the same real-world speed regardless of device FPS.
                 float stepX = (dx / distance) * effectiveSpeed * speedFrac * deltaTime;
                 float stepY = (dy / distance) * effectiveSpeed * speedFrac * deltaTime;
+                // Never step past the target: with a large deltaTime (offline catch-up
+                // runs in 2 s steps, or a frame hitch on a slow phone) an uncapped step
+                // overshoots, the unit bounces around the target, and the stuck check
+                // gives up -- villagers then stop gathering while the app is closed.
+                {
+                    float stepLen = std::sqrt(stepX * stepX + stepY * stepY);
+                    if (stepLen > distance && stepLen > 0.0f) {
+                        stepX *= distance / stepLen;
+                        stepY *= distance / stepLen;
+                    }
+                }
 
                 // 2026-09-10: per the user's request that villagers/soldiers
                 // "don't bump into buildings, stop before that" -- rather
@@ -2810,11 +3501,9 @@ void GameLogic::update(float deltaTime) {
                     Vector2f steerDir = steerAroundBuilding(*entity, *blocker,
                                                              entity->targetPosition.x, entity->targetPosition.y);
                     float steerStepLen = effectiveSpeed * speedFrac * deltaTime;
-                    entity->position.x += steerDir.x * steerStepLen;
-                    entity->position.y += steerDir.y * steerStepLen;
+                    moveRespectingTerrain(*entity, steerDir.x * steerStepLen, steerDir.y * steerStepLen);
                 } else {
-                    entity->position.x += stepX;
-                    entity->position.y += stepY;
+                    moveRespectingTerrain(*entity, stepX, stepY);
                 }
             }
         } else if (entity->type == EntityType::VILLAGER) {
@@ -2853,6 +3542,7 @@ void GameLogic::update(float deltaTime) {
                 if (entity->actionTimer >= kChickenHuntSeconds) {
                     entity->actionTimer = 0.0f;
                     food_ += kChickenHuntFoodYield;
+                    pushFx(FxType::FOOD, entity->position.x, entity->position.y, kChickenHuntFoodYield);
                     xp_ += 2;
                     idsToRemove.push_back(chickenTarget->id);
                     pushMessage("A villager caught a chicken for food.", false);
@@ -2877,14 +3567,18 @@ void GameLogic::update(float deltaTime) {
                 float gatherInterval = kGatherIntervalSeconds *
                         (1.0f - std::min(0.5f, 0.1f * (entity->level - 1)));
                 entity->gatherTimer += deltaTime;
-                if (entity->gatherTimer >= gatherInterval) {
+                // while, not if: a long step (offline catch-up) can cover several ticks.
+                while (entity->gatherTimer >= gatherInterval && tile.charges > 0) {
                     entity->gatherTimer -= gatherInterval;
                     tile.charges -= 1;
                     TileType depletedType = tile.type; // tile.type may flip to GRASS just below
                     if (tile.type == TileType::WOOD) {
                         wood_ += kGatherYield;
+                        pushFx(FxType::WOOD, entity->position.x, entity->position.y, kGatherYield);
                     } else if (tile.type == TileType::GOLD) {
-                        gold_ += kGatherYield;
+                        int goldTick = kGatherYield + regionGoldBonus(tx, ty); // emirate bonuses
+                        gold_ += goldTick;
+                        pushFx(FxType::GOLD, entity->position.x, entity->position.y, goldTick);
                     }
                     xp_ += 1;
                     if (tile.charges <= 0) {
@@ -3176,6 +3870,7 @@ void GameLogic::update(float deltaTime) {
                 if (entity->actionTimer >= kHuntSeconds) {
                     entity->actionTimer = 0.0f;
                     food_ += kHuntFoodYield;
+                    pushFx(FxType::FOOD, entity->position.x, entity->position.y, kHuntFoodYield);
                     xp_ += 5;
                     idsToRemove.push_back(target->id);
                     pushMessage("A soldier hunted a sheep for food.", false);
@@ -3193,6 +3888,7 @@ void GameLogic::update(float deltaTime) {
                 if (entity->actionTimer >= kRabbitHuntSeconds) {
                     entity->actionTimer = 0.0f;
                     food_ += kRabbitHuntFoodYield;
+                    pushFx(FxType::FOOD, entity->position.x, entity->position.y, kRabbitHuntFoodYield);
                     xp_ += 3;
                     idsToRemove.push_back(target->id);
                     pushMessage("A soldier caught a rabbit for food.", false);
@@ -3218,6 +3914,7 @@ void GameLogic::update(float deltaTime) {
                             (1.0f + getVeteranBonusFrac(entity->veteranRank)) *
                             (1.0f + ancestorBlessingAttackBonusFrac_));
                     target->health -= attackAmount;
+                    pushFx(FxType::HIT, target->position.x, target->position.y, attackAmount);
                     // 2026-09-10: a plain ENEMY_CAMP left alone grows stronger
                     // over time -- see updateCampGrowth() -- so unlike every
                     // other hostile here its attack scales with target->level
@@ -3231,6 +3928,7 @@ void GameLogic::update(float deltaTime) {
                     else if (target->type == EntityType::ELEPHANT) hostileAttack = kElephantAttack;
                     else if (target->type == EntityType::BEAR) hostileAttack = kBearAttack;
                     entity->health -= hostileAttack;
+                    if (hostileAttack >= 20) pushFx(FxType::HEAVY_HIT, entity->position.x, entity->position.y, hostileAttack);
 
                     if (target->health <= 0) {
                         idsToRemove.push_back(target->id);
@@ -3307,6 +4005,7 @@ void GameLogic::update(float deltaTime) {
                             // defeated raider -- see its own comment above.
                             raiderMonsterCooldownRemaining_ = kRaiderMonsterMinGapSeconds;
                             gold_ += kApeBossGoldReward;
+                            pushFx(FxType::REWARD, target->position.x, target->position.y, kApeBossGoldReward);
                             wood_ += kApeBossWoodReward;
                             food_ += kApeBossFoodReward;
                             xp_ += kApeBossDefeatXp;
@@ -3316,7 +4015,7 @@ void GameLogic::update(float deltaTime) {
                             pendingChallengeY_ = target->position.y;
                             char msg[224];
                             std::snprintf(msg, sizeof(msg),
-                                          "VICTORY! The giant ape has been slain! "
+                                          "VICTORY! The desert ghoul has been slain! "
                                           "+%d gold, +%d wood, +%d food. Fireworks light up the "
                                           "settlement in celebration!",
                                           kApeBossGoldReward, kApeBossWoodReward, kApeBossFoodReward);
@@ -3324,6 +4023,7 @@ void GameLogic::update(float deltaTime) {
                         } else if (target->type == EntityType::ELEPHANT ||
                                    target->type == EntityType::BEAR) {
                             gold_ += kElephantBearGoldReward;
+                            pushFx(FxType::REWARD, target->position.x, target->position.y, kElephantBearGoldReward);
                             wood_ += kElephantBearWoodReward;
                             xp_ += kElephantBearDefeatXp;
                             // 2026-09-26: goal level 22 (see getGoalStage()'s doc comment) --
@@ -3335,7 +4035,7 @@ void GameLogic::update(float deltaTime) {
                             pendingCampY_ = target->position.y;
                             char msg[160];
                             std::snprintf(msg, sizeof(msg), "%s defeated! +%d gold, +%d wood.",
-                                          target->type == EntityType::ELEPHANT ? "Elephant" : "Bear",
+                                          target->type == EntityType::ELEPHANT ? "Camel bull" : "Striped hyena",
                                           kElephantBearGoldReward, kElephantBearWoodReward);
                             pushMessage(msg);
                         } else {
@@ -3348,6 +4048,8 @@ void GameLogic::update(float deltaTime) {
                             int campGoldPayout = (int) std::lround(kCampGoldReward * campRewardMult);
                             int campWoodPayout = (int) std::lround(kCampWoodReward * campRewardMult);
                             gold_ += campGoldPayout;
+                            if (target->regionId >= 0) pendingRegionClaims_.push_back(target->regionId);
+                            pushFx(FxType::REWARD, target->position.x, target->position.y, campGoldPayout);
                             wood_ += campWoodPayout;
                             xp_ += kCampDefeatXp;
                             pendingCampConquest_ = true;
@@ -3379,7 +4081,7 @@ void GameLogic::update(float deltaTime) {
                                 if (e2->type == EntityType::VILLAGER) villagerCount++;
                             }
                             bool rescuedVillager = false;
-                            if (villagerCount < kMaxVillagers) {
+                            if (villagerCount < getMaxVillagers()) {
                                 spawnEntity(EntityType::VILLAGER,
                                             target->position.x, target->position.y);
                                 rescuedVillager = true;
@@ -3570,6 +4272,7 @@ void GameLogic::update(float deltaTime) {
                 if (entity->actionTimer >= kCombatTickSeconds) {
                     entity->actionTimer = 0.0f;
                     victim->health -= kApeBossAttack;
+                    pushFx(FxType::HEAVY_HIT, victim->position.x, victim->position.y, kApeBossAttack);
                     if (victim->health <= 0) {
                         idsToRemove.push_back(victim->id);
                         // 2026-09-09: per the user's request, the ape's
@@ -3578,19 +4281,23 @@ void GameLogic::update(float deltaTime) {
                         // around to immediately hunt its next victim, and the
                         // usual 30-minute cooldown starts before another
                         // raider/monster attack can begin.
-                        idsToRemove.push_back(entity->id);
-                        raiderMonsterCooldownRemaining_ = kRaiderMonsterMinGapSeconds;
                         char msg[192];
-                        std::snprintf(msg, sizeof(msg),
-                                      "The giant ape crushed %s and withdrew back into the wilds.",
-                                      victim->type == EntityType::SOLDIER ? "a soldier" : "an undefended villager");
+                        if (victim->type == EntityType::SOLDIER) {
+                            // economy fix 2026-11-28: stays and fights the army
+                            std::snprintf(msg, sizeof(msg), "The desert ghoul crushed a soldier! Send your soldiers in together.");
+                        } else {
+                            idsToRemove.push_back(entity->id);
+                            raiderMonsterCooldownRemaining_ = kRaiderMonsterMinGapSeconds;
+                            std::snprintf(msg, sizeof(msg),
+                                          "The desert ghoul crushed an undefended villager and withdrew back into the dunes.");
+                        }
                         pushMessage(msg);
                         entity->alertMessageSent = false;
                     } else if (!entity->alertMessageSent) {
                         // Only warn once per engagement -- see the identical
                         // guard/comment on the WOLF branch above.
                         entity->alertMessageSent = true;
-                        pushMessage("The giant ape is on the attack -- send soldiers to fight it off!");
+                        pushMessage("The desert ghoul is on the attack -- send soldiers to fight it off!");
                     }
                 }
             } else {
@@ -3639,12 +4346,12 @@ void GameLogic::update(float deltaTime) {
                     if (buildingHere->health <= 0) {
                         idsToRemove.push_back(buildingHere->id);
                         std::snprintf(msg, sizeof(msg),
-                                      "The giant ape smashed your already-damaged %s to rubble and made "
+                                      "The desert ghoul smashed your already-damaged %s to rubble and made "
                                       "off with much of your gold, wood, and food!",
                                       label);
                     } else {
                         std::snprintf(msg, sizeof(msg),
-                                      "The giant ape rampaged through your %s and made off with much of "
+                                      "The desert ghoul rampaged through your %s and made off with much of "
                                       "your gold, wood, and food! Tap it to repair for %d gold before "
                                       "it's destroyed for good.",
                                       label, kBuildingRepairGoldCost);
@@ -3672,7 +4379,7 @@ void GameLogic::update(float deltaTime) {
                         if (prey) {
                             entity->targetPosition = prey->position;
                             entity->isMoving = true;
-                            pushMessage("The giant ape is on the move and closing in -- keep watch!");
+                            pushMessage("The desert ghoul is on the move and closing in -- keep watch!");
                         }
                         // If it didn't roll a hunt this check, fall through to
                         // the march-on-building fallback below instead of just
@@ -3732,7 +4439,7 @@ void GameLogic::update(float deltaTime) {
             // never raids buildings or steals resources.
             const bool isBear = entity->type == EntityType::BEAR;
             const int attack = isBear ? kBearAttack : kElephantAttack;
-            const char *name = isBear ? "bear" : "elephant";
+            const char *name = isBear ? "striped hyena" : "raging camel bull"; // 2026-11-28 UAE reskin
 
             std::shared_ptr<Entity> victim;
             float bestVictimDist = kCombatRange;
@@ -3755,11 +4462,20 @@ void GameLogic::update(float deltaTime) {
                 if (entity->actionTimer >= kCombatTickSeconds) {
                     entity->actionTimer = 0.0f;
                     victim->health -= attack;
+                    pushFx(attack >= 20 ? FxType::HEAVY_HIT : FxType::HIT, victim->position.x, victim->position.y, attack);
                     char msg[160];
                     if (victim->health <= 0) {
                         idsToRemove.push_back(victim->id);
-                        std::snprintf(msg, sizeof(msg), "A %s killed %s! Keep soldiers near your workers.", name,
-                                      victim->type == EntityType::SOLDIER ? "a soldier" : "an undefended villager");
+                        if (victim->type == EntityType::SOLDIER) {
+                            // Stays and fights -- otherwise it could never be beaten by an army
+                            // arriving a few soldiers at a time (Level 22).
+                            std::snprintf(msg, sizeof(msg), "A %s killed a soldier! Send your soldiers in together.", name);
+                        } else {
+                            std::snprintf(msg, sizeof(msg),
+                                          "A %s killed an undefended villager and ran back into the desert. "
+                                          "Keep soldiers near your workers.", name);
+                            idsToRemove.push_back(entity->id); // economy fix 2026-11-28: withdraws after killing a worker
+                        }
                         pushMessage(msg);
                         entity->alertMessageSent = false;
                     } else if (!entity->alertMessageSent) {
@@ -3936,7 +4652,20 @@ void GameLogic::update(float deltaTime) {
                 entities_.end());
     }
 
+    for (int r : pendingRegionClaims_) claimRegion(r); // 2026-11-28: emirates
+    pendingRegionClaims_.clear();
+    updateRegions();
+
     resolveUnitSeparation();
+    // UAE map: undo any overlap push that shoved a unit off the land.
+    for (auto &e : entities_) {
+        if (isWalkableTile((int) std::lround(e->position.x), (int) std::lround(e->position.y))) {
+            e->lastLandPosition = e->position;
+            e->hasLastLand = true;
+        } else if (e->hasLastLand) {
+            e->position = e->lastLandPosition;
+        }
+    }
     updateGoalProgress();
     updateFoodAlert(deltaTime);
 }

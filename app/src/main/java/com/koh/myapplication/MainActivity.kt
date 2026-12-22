@@ -148,6 +148,14 @@ class MainActivity : GameActivity() {
     /** Tag on overlays (Settings, Achievements) that Back should close. */
     private val kClosableOverlayTag = "koh_closable_overlay"
 
+    /**
+     * 2026-10-17: public privacy-policy page, linked from Settings (Google
+     * Play requires the link both in the app and on the store listing). If
+     * the policy is ever hosted somewhere else, change it here and in Play
+     * Console's "Privacy policy" field.
+     */
+    private val kPrivacyPolicyUrl = "https://minhasar.github.io/koh-privacy/"
+
     private fun setupBackButton() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -700,6 +708,492 @@ class MainActivity : GameActivity() {
         runOnUiThread {
             showSettingsOverlay()
         }
+    }
+
+
+    // --- Chronicle: the UAE story (2026-11-28) --------------------------------
+    //
+    // One chapter per level, from the 1761 well on Abu Dhabi island to the
+    // Union in 1971 (text in ChronicleStory.kt). Opened by native code when a
+    // level is reached (isNew) and when the player taps the "Level N" strip.
+    // A new chapter waits until the player has a name and the welcome / other
+    // overlays are closed, so it never stacks on top of them.
+
+    private val kWelcomeOverlayTag = "koh_welcome_overlay"
+    private var chronicleOverlay: View? = null
+    private var chronicleIndex = 0       // chapter on screen
+    private var chronicleUnlocked = 0    // furthest chapter the player may page to
+    private var chronicleNewFrom = -1    // first chapter of the batch just unlocked (-1 = none)
+    private var pendingChronicle: Triple<Int, Int, Boolean>? = null
+    private val chronicleHandler = Handler(Looper.getMainLooper())
+
+    @Keep
+    @Suppress("unused")
+    fun openChronicle(stage: Int, unlockedStage: Int, isNew: Boolean) {
+        runOnUiThread { requestChronicle(stage, unlockedStage, isNew) }
+    }
+
+    private fun requestChronicle(stage: Int, unlockedStage: Int, isNew: Boolean) {
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        // Several levels can complete in the same moment (e.g. a House was
+        // already built when the wood target is met). Keep the reader on the
+        // first new chapter and let "Next" walk through the rest.
+        if (isNew && chronicleNewFrom >= 0 && chronicleOverlay?.parent != null) {
+            chronicleUnlocked = maxOf(chronicleUnlocked, unlockedStage)
+            showChronicleOverlay(chronicleIndex, chronicleUnlocked, false)
+            return
+        }
+        var busy = false
+        if (isNew) {
+            if (getHeroName().isEmpty()) busy = true
+            for (i in 0 until root.childCount) {
+                val child = root.getChildAt(i)
+                if (child.tag == kWelcomeOverlayTag ||
+                    (child.tag == kClosableOverlayTag && child !== chronicleOverlay)) {
+                    busy = true
+                }
+            }
+        }
+        if (busy) {
+            val prev = pendingChronicle
+            pendingChronicle = if (prev == null) Triple(stage, unlockedStage, isNew)
+                else Triple(minOf(prev.first, stage), maxOf(prev.second, unlockedStage), true)
+            chronicleHandler.removeCallbacksAndMessages(null)
+            chronicleHandler.postDelayed({
+                val p = pendingChronicle
+                pendingChronicle = null
+                if (p != null) requestChronicle(p.first, p.second, p.third)
+            }, 700L)
+            return
+        }
+        chronicleNewFrom = if (isNew) stage else -1
+        showChronicleOverlay(stage, unlockedStage, isNew)
+    }
+
+    private fun showChronicleOverlay(stage: Int, unlockedStage: Int, isNew: Boolean) {
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        chronicleOverlay?.let { root.removeView(it) } // never stack two copies
+        val density = resources.displayMetrics.density
+        fun dp(value: Float): Int = (value * density).toInt()
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+
+        val colorParchment = 0xFFFBF5E6.toInt()
+        val colorGold = 0xFFC9A227.toInt()
+        val colorInk = 0xFF2B1D0E.toInt()
+        val colorInkSoft = 0xFF6B5A44.toInt()
+        val colorSection = 0xFF8A5A00.toInt()
+        val colorCardStroke = 0xFFE5D8BD.toInt()
+        val colorHeritageBg = 0xFFFFF4D2.toInt()
+        val colorGreen = 0xFF2E7D32.toInt()
+        val colorTeal = 0xFF00796B.toInt()
+
+        val lastIndex = ChronicleStory.chapters.size - 1
+        val index = stage.coerceIn(0, lastIndex)
+        val unlocked = unlockedStage.coerceIn(0, lastIndex)
+        val chapter = ChronicleStory.chapter(index)
+        val part = ChronicleStory.part(chapter.part)
+        val name = getHeroName().ifEmpty { kDefaultHeroName }
+        val isEpilogue = index == lastIndex
+        val isCurrent = index == unlocked
+        chronicleIndex = index
+        chronicleUnlocked = unlocked
+        val showRibbon = chronicleNewFrom in 0..index
+
+        val overlay = FrameLayout(this).apply {
+            tag = kClosableOverlayTag // Back closes it (see setupBackButton())
+            setBackgroundColor(0xCC000000.toInt())
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = true
+            isFocusable = true
+        }
+        fun close() {
+            root.removeView(overlay)
+            if (chronicleOverlay === overlay) {
+                chronicleOverlay = null
+                chronicleNewFrom = -1
+            }
+        }
+        overlay.setOnClickListener { close() }
+        applySafeInsetsPadding(overlay)
+
+        val panelWidth = minOf((screenW * 0.78f).toInt(), dp(780f))
+        val panelHeight = (screenH * 0.92f).toInt()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22f).toFloat()
+                setColor(colorParchment)
+                setStroke(dp(2f), colorGold)
+            }
+            setPadding(dp(24f), dp(14f), dp(24f), dp(12f))
+            isClickable = true // swallow taps so they don't close the overlay
+        }
+
+        // Header: part / chapter on the left, level counter on the right, close button.
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "PART ${part.number} · ${part.title.uppercase()}"
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+            setTextColor(colorSection)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(TextView(this).apply {
+            val united = readRegions().first
+            text = "Emirates ${united.first}/${united.second}"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(0xFFFFFFFF.toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14f).toFloat()
+                setColor(colorSection)
+            }
+            setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+            setOnClickListener {
+                close()
+                showEmiratesOverlay()
+            }
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(12f) })
+        header.addView(TextView(this).apply {
+            text = if (isEpilogue) "Epilogue" else "Level ${index + 1} of ${lastIndex}"
+            textSize = 12.5f
+            setTextColor(colorInkSoft)
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(12f) })
+        header.addView(TextView(this).apply {
+            text = "×"
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(colorInk)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFFEDE4CF.toInt())
+            }
+            setOnClickListener { close() }
+        }, LinearLayout.LayoutParams(dp(38f), dp(38f)))
+        panel.addView(header)
+
+        // Scrolling body: ribbon, title, year, story, task, heritage note.
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        if (showRibbon) {
+            body.addView(TextView(this).apply {
+                text = if (index == 0) "  Your story begins  " else "  New chapter  "
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(0xFFFFFFFF.toInt())
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10f).toFloat()
+                    setColor(colorGold)
+                }
+                setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8f) })
+        }
+
+        body.addView(TextView(this).apply {
+            text = ChronicleStory.withName(chapter.title, name)
+            textSize = 25f
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            setTextColor(colorInk)
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6f) })
+        body.addView(TextView(this).apply {
+            text = "${chapter.year}  ·  ${part.era}"
+            textSize = 13.5f
+            setTextColor(colorInkSoft)
+        })
+        body.addView(View(this).apply { setBackgroundColor(colorGold) },
+            LinearLayout.LayoutParams(dp(64f), dp(2f)).apply { topMargin = dp(8f); bottomMargin = dp(10f) })
+
+        body.addView(TextView(this).apply {
+            text = ChronicleStory.withName(chapter.story, name)
+            textSize = 16f
+            typeface = Typeface.SERIF
+            setTextColor(colorInk)
+            setLineSpacing(dp(3f).toFloat(), 1.05f)
+        })
+
+        fun card(label: String, labelColor: Int, textValue: String, bg: Int, italic: Boolean): View {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14f).toFloat()
+                    setColor(bg)
+                    setStroke(dp(1f), colorCardStroke)
+                }
+                setPadding(dp(14f), dp(10f), dp(14f), dp(11f))
+            }
+            box.addView(TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                letterSpacing = 0.08f
+                setTextColor(labelColor)
+            })
+            box.addView(TextView(this).apply {
+                text = textValue
+                textSize = if (italic) 14f else 15f
+                if (italic) setTypeface(typeface, Typeface.ITALIC)
+                setTextColor(colorInk)
+                setLineSpacing(dp(2f).toFloat(), 1.0f)
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(3f) })
+            return box
+        }
+        val taskLabel = when {
+            isEpilogue -> "THE STORY IS COMPLETE"
+            isCurrent -> "YOUR TASK"
+            else -> "COMPLETED ✓"
+        }
+        body.addView(card(taskLabel, if (isCurrent && !isEpilogue) colorTeal else colorGreen,
+            chapter.task, 0xFFFFFFFF.toInt(), false),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(14f) })
+        body.addView(card("DID YOU KNOW?", colorSection, chapter.heritage, colorHeritageBg, true),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(10f); bottomMargin = dp(6f) })
+
+        val scroll = ScrollView(this).apply {
+            addView(body, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+            isVerticalScrollBarEnabled = true
+        }
+        panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Footer: page back / forward through unlocked chapters, Continue closes.
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8f), 0, 0)
+        }
+        fun pill(label: String, enabled: Boolean, filled: Boolean, onTap: () -> Unit): TextView =
+            TextView(this).apply {
+                text = label
+                textSize = 14.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(16f), dp(9f), dp(16f), dp(9f))
+                setTextColor(if (filled) 0xFFFFFFFF.toInt() else if (enabled) colorInk else 0x553B2A14)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(18f).toFloat()
+                    if (filled) setColor(colorSection) else {
+                        setColor(0x00000000)
+                        setStroke(dp(1.5f), if (enabled) colorGold else 0x33C9A227)
+                    }
+                }
+                isEnabled = enabled
+                if (enabled) setOnClickListener { onTap() }
+            }
+        footer.addView(pill("‹  Previous", index > 0, false) {
+            showChronicleOverlay(index - 1, unlocked, false)
+        })
+        footer.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        footer.addView(pill("Continue", true, true) { close() })
+        footer.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        footer.addView(pill("Next  ›", index < unlocked, false) {
+            showChronicleOverlay(index + 1, unlocked, false)
+        })
+        panel.addView(footer)
+
+        overlay.addView(panel, FrameLayout.LayoutParams(panelWidth, panelHeight, Gravity.CENTER))
+        root.addView(overlay)
+        chronicleOverlay = overlay
+        if (isNew) {
+            overlay.alpha = 0f
+            overlay.animate().alpha(1f).setDuration(280L).start()
+        }
+    }
+
+    // --- Emirates screen (2026-11-28) ---------------------------------------
+    // Lists the eight regions (six emirates + Al Ain and Liwa): who holds
+    // them, their bonus, "Show" (pans the camera there) and "Send army"
+    // (selects every soldier and attacks the region's guard camp).
+    // Opened from the Chronicle card's header.
+
+    private external fun nativeGetRegionsSnapshot(): String
+    private external fun nativeSendArmyToRegion(region: Int)
+
+    private data class RegionRow(
+        val id: Int, val held: Boolean, val name: String, val bonus: String,
+        val x: Float, val y: Float, val campLevel: Int, val isEmirate: Boolean,
+        val unlockLevel: Int = 1, val campPresent: Boolean = true
+    )
+
+    private fun readRegions(): Pair<Pair<Int, Int>, List<RegionRow>> {
+        val raw = try { nativeGetRegionsSnapshot() } catch (e: Exception) { "" }
+        var held = 1
+        var total = 7
+        val rows = mutableListOf<RegionRow>()
+        for (line in raw.lines()) {
+            val f = line.split("|")
+            if (f.getOrNull(0) == "U" && f.size >= 3) {
+                held = f[1].toIntOrNull() ?: 1
+                total = f[2].toIntOrNull() ?: 7
+            } else if (f.getOrNull(0) == "R" && f.size >= 11) {
+                rows.add(RegionRow(f[1].toIntOrNull() ?: continue, f[2] == "1", f[3], f[4],
+                    f[5].toFloatOrNull() ?: 0f, f[6].toFloatOrNull() ?: 0f, f[7].toIntOrNull() ?: 1, f[8] == "1",
+                    f[9].toIntOrNull() ?: 1, f[10] == "1"))
+            }
+        }
+        return Pair(Pair(held, total), rows)
+    }
+
+    private var emiratesOverlay: View? = null
+
+    private fun showEmiratesOverlay() {
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        emiratesOverlay?.let { root.removeView(it) }
+        val density = resources.displayMetrics.density
+        fun dp(value: Float): Int = (value * density).toInt()
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        val colorParchment = 0xFFFBF5E6.toInt()
+        val colorGold = 0xFFC9A227.toInt()
+        val colorInk = 0xFF2B1D0E.toInt()
+        val colorInkSoft = 0xFF6B5A44.toInt()
+        val colorSection = 0xFF8A5A00.toInt()
+        val colorGreen = 0xFF2E7D32.toInt()
+        val colorRed = 0xFFB23A2E.toInt()
+        val colorCardStroke = 0xFFE5D8BD.toInt()
+
+        val (counts, rows) = readRegions()
+        val overlay = FrameLayout(this).apply {
+            tag = kClosableOverlayTag
+            setBackgroundColor(0xCC000000.toInt())
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            isClickable = true
+            isFocusable = true
+        }
+        fun close() {
+            root.removeView(overlay)
+            if (emiratesOverlay === overlay) emiratesOverlay = null
+        }
+        overlay.setOnClickListener { close() }
+        applySafeInsetsPadding(overlay)
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22f).toFloat()
+                setColor(colorParchment)
+                setStroke(dp(2f), colorGold)
+            }
+            setPadding(dp(22f), dp(14f), dp(22f), dp(12f))
+            isClickable = true
+        }
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(TextView(this).apply {
+            text = "Unite the Emirates"
+            textSize = 22f
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            setTextColor(colorInk)
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "${counts.first} of ${counts.second} emirates united  ·  clear a region's raider camp to claim it. More open as your story unfolds."
+            textSize = 13f
+            setTextColor(colorInkSoft)
+        })
+        header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(TextView(this).apply {
+            text = "×"
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(colorInk)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFFEDE4CF.toInt()) }
+            setOnClickListener { close() }
+        }, LinearLayout.LayoutParams(dp(38f), dp(38f)))
+        panel.addView(header)
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun pill(label: String, filled: Boolean, onTap: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
+            setTextColor(if (filled) 0xFFFFFFFF.toInt() else colorInk)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16f).toFloat()
+                if (filled) setColor(colorSection) else { setColor(0x00000000); setStroke(dp(1.5f), colorGold) }
+            }
+            setOnClickListener { onTap() }
+        }
+        // Abu Dhabi first, always held.
+        val all = listOf(RegionRow(-1, true, "Abu Dhabi", "Your home and capital", 0f, 0f, 0, true)) + rows
+        for (r in all) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14f).toFloat()
+                    setColor(if (r.held) 0xFFF1F8E9.toInt() else 0xFFFFFFFF.toInt())
+                    setStroke(dp(1f), colorCardStroke)
+                }
+                setPadding(dp(14f), dp(9f), dp(10f), dp(9f))
+            }
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this).apply {
+                text = if (r.isEmirate) r.name else "${r.name} (Abu Dhabi region)"
+                textSize = 16f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(colorInk)
+            })
+            col.addView(TextView(this).apply {
+                text = when {
+                    r.held -> "United ✓  ·  ${r.bonus}"
+                    !r.campPresent -> "Opens at Level ${r.unlockLevel}  ·  Bonus: ${r.bonus}"
+                    else -> "Held by raiders (camp level ${r.campLevel})  ·  Bonus: ${r.bonus}"
+                }
+                textSize = 13f
+                setTextColor(if (r.held) colorGreen else if (!r.campPresent) colorInkSoft else colorRed)
+            })
+            card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (r.id >= 0) {
+                card.addView(pill("Show", false) {
+                    close()
+                    try { nativeFocusCameraOnThreat(r.x, r.y) } catch (e: Exception) { }
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { marginStart = dp(6f) })
+                if (!r.held && r.campPresent) {
+                    card.addView(pill("Send army", true) {
+                        close()
+                        try {
+                            nativeSendArmyToRegion(r.id)
+                            nativeFocusCameraOnThreat(r.x, r.y)
+                        } catch (e: Exception) { }
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { marginStart = dp(6f) })
+                }
+            }
+            list.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(8f) })
+        }
+        val scroll = ScrollView(this).apply {
+            addView(list, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        overlay.addView(panel, FrameLayout.LayoutParams(minOf((screenW * 0.82f).toInt(), dp(820f)),
+            (screenH * 0.92f).toInt(), Gravity.CENTER))
+        root.addView(overlay)
+        emiratesOverlay = overlay
     }
 
     // --- Achievements screen (2026-10-17) -----------------------------------
@@ -1415,6 +1909,7 @@ class MainActivity : GameActivity() {
         val screenH = resources.displayMetrics.heightPixels
 
         val overlay = FrameLayout(this).apply {
+            tag = kWelcomeOverlayTag // 2026-11-28: the first Chronicle chapter waits for this to close
             setBackgroundColor(0xAA000000.toInt())
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1471,17 +1966,21 @@ class MainActivity : GameActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(2f); bottomMargin = dp(12f) })
 
+        // 2026-11-28: reworded for the UAE map (palms, pearls, the island start)
+        // and the Chronicle; the old "inventory button" tip is gone with that button.
         val tips = listOf(
-            "You start with one villager and an axe. Tap them, then tap a tree to send them to chop wood.",
-            "Tap open ground to move your selected unit; tap gold ore to start mining instead.",
-            "Tap more trees/ore while they're already working to queue up to 5 jobs -- they'll work through the list.",
+            "You start on Abu Dhabi island with one villager. Tap them, then tap a date palm, ghaf tree or mangrove to gather wood.",
+            "Gold comes from pearl beds along the shore and copper in the mountains. Tap one to send a villager there.",
+            "Tap open sand to move your selected unit. Units walk around the sea; the island joins the mainland at Al Maqta.",
+            "Tap more palms or pearl beds while a villager is working to queue up to 5 jobs.",
             "Tapping a villager opens their panel: level, queued jobs, and an upgrade for faster work.",
-            "Once you've gathered around 100 wood, use the Build menu in the bottom bar to build a House.",
-            "Each House houses 2 villagers -- build more before you can hire past that.",
-            "Buy a Farm from the Build menu, then tap it once built to cycle wheat, corn, or pumpkin.",
-            "Pinch with two fingers to zoom in or out; drag with one finger to scroll the map.",
-            "Check the inventory button for a full rundown of your wood, gold, food, and people.",
-            "Keep an eye on food -- you'll get a warning if it's running low for your people."
+            "Once you have 100 wood, open Build in the bottom bar and build a House. Each House holds 2 villagers.",
+            "Build a Farm, then tap it to plant a crop. A farm grows nothing until something is planted.",
+            "Switch on Teamwork in the bottom bar and idle villagers will find work by themselves.",
+            "Tap the Level strip under the top banner to read your chapter of the story.",
+            "From the story card, open Emirates to find the other emirates. Clear each one's raider camp to unite it with yours.",
+            "Pinch with two fingers to zoom; drag with one finger to scroll the map.",
+            "Keep an eye on food. You'll get a warning if it runs low for your people."
         )
 
         val tipsContainer = LinearLayout(this).apply {
@@ -2118,6 +2617,32 @@ class MainActivity : GameActivity() {
             text = versionText
             setTextColor(0xFFE9EDF5.toInt())
             textSize = 14f
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(18f) })
+
+        // --- Privacy Policy -------------------------------------------------
+        // 2026-10-17: Google Play requires a link to the privacy policy inside
+        // the app as well as on the store listing. Opens kPrivacyPolicyUrl in
+        // the phone's browser.
+        scrollContent.addView(sectionLabel("Privacy Policy"), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(4f) })
+        scrollContent.addView(TextView(this).apply {
+            text = "View our privacy policy"
+            setTextColor(0xFF7FB2FF.toInt())
+            textSize = 14f
+            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
+            isClickable = true
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(kPrivacyPolicyUrl)))
+                } catch (_: Exception) {
+                    // No browser available -- nothing sensible to fall back to.
+                }
+            }
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT

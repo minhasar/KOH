@@ -102,6 +102,13 @@ static std::string gAchievementsSnapshot;
 // tryInvokeAncestorBlessing() is called from now. -1 = nothing pending.
 static std::atomic<int> gBlessingRequestIndex{-1};
 
+// 2026-11-28 (emirates): Emirates screen data (GameLogic::getRegionsSnapshot(),
+// refreshed on the game thread like gAchievementsSnapshot) and its
+// "Send army" request (region id, -1 = none), consumed on the game thread.
+static std::mutex gRegionsMutex;
+static std::string gRegionsSnapshot;
+static std::atomic<int> gSendArmyRegion{-1};
+
 // 2026-10-17: Android Back button support. gNativePopupOpen mirrors
 // Renderer::isAnyPopupOpen() once per loop iteration so the UI thread can
 // decide, without touching the Renderer, whether Back should close an
@@ -281,6 +288,12 @@ static void syncGamePopupsForBackButton(android_app *pApp) {
         pRenderer->closeAllPopups();
     }
     gNativePopupOpen.store(pRenderer->isAnyPopupOpen());
+}
+
+static void sendArmyToRegionIfRequested() {
+    int region = gSendArmyRegion.exchange(-1);
+    if (region < 0 || !gGame) return;
+    gGame->sendArmyToRegion(region);
 }
 
 static void invokeAncestorBlessingIfRequested() {
@@ -469,6 +482,23 @@ Java_com_koh_myapplication_MainActivity_nativeInvokeAncestorBlessing(JNIEnv *env
     gBlessingRequestIndex.store((int) fallenHeroIndex);
 }
 
+/*! 2026-11-28: Kotlin -> native, the Emirates screen's data (copied under its mutex). */
+JNIEXPORT jstring JNICALL
+Java_com_koh_myapplication_MainActivity_nativeGetRegionsSnapshot(JNIEnv *env, jobject activity) {
+    std::string snapshot;
+    {
+        std::lock_guard<std::mutex> lock(gRegionsMutex);
+        snapshot = gRegionsSnapshot;
+    }
+    return env->NewStringUTF(snapshot.c_str());
+}
+
+/*! 2026-11-28: Kotlin -> native, "Send army" on the Emirates screen (handled on the game thread). */
+JNIEXPORT void JNICALL
+Java_com_koh_myapplication_MainActivity_nativeSendArmyToRegion(JNIEnv *env, jobject activity, jint region) {
+    gSendArmyRegion.store((int) region);
+}
+
 /*!
  * Enable the motion events you want to handle; not handled events are
  * passed back to OS for further processing. For this example case,
@@ -575,6 +605,7 @@ void android_main(struct android_app *pApp) {
         // background-simulation path below should run before this).
         focusCameraOnThreatIfRequested(pApp);
         invokeAncestorBlessingIfRequested();
+        sendArmyToRegionIfRequested();
         syncGamePopupsForBackButton(pApp);
 
         // 2026-09-27: keep the King-mood snapshot (see gKingIsSad's doc
@@ -620,6 +651,11 @@ void android_main(struct android_app *pApp) {
             {
                 std::lock_guard<std::mutex> lock(gAchievementsMutex);
                 gAchievementsSnapshot = std::move(achievementsSnapshot);
+            }
+            std::string regionsSnapshot = gGame->getRegionsSnapshot();
+            {
+                std::lock_guard<std::mutex> lock(gRegionsMutex);
+                gRegionsSnapshot = std::move(regionsSnapshot);
             }
         }
 

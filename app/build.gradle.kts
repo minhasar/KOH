@@ -9,9 +9,14 @@ android {
     }
 
     defaultConfig {
+        // Play Store ID -- must match the app created in Play Console
+        // (com.maximozzilla.koh). Never change it after the first upload.
+        // `namespace` above stays com.koh.myapplication on purpose: the native
+        // JNI function names depend on the Kotlin package, not on this ID.
+        applicationId = "com.maximozzilla.koh"
         minSdk = 30
         targetSdk = 37
-        versionCode = 1
+        versionCode = 2
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

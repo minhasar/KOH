@@ -261,6 +261,17 @@ void Renderer::render() {
     deltaTime = std::max(0.0f, std::min(deltaTime, 0.25f));
     lastTime_ = (uint64_t) currentTime;
     animTime_ += deltaTime;
+    // 2026-11-28: screen shake after a heavy blow (see renderFx()) -- offsets
+    // the camera in gameToView() only, so taps are unaffected.
+    if (shakeTime_ > 0.0f) {
+        shakeTime_ = std::max(0.0f, shakeTime_ - deltaTime);
+        float k = shakeTime_ / kShakeSeconds;
+        shakeX_ = shakeMag_ * k * std::sin(animTime_ * 73.0f);
+        shakeY_ = shakeMag_ * k * std::cos(animTime_ * 61.0f);
+    } else {
+        shakeX_ = 0.0f;
+        shakeY_ = 0.0f;
+    }
     lastFrameDeltaTime_ = deltaTime; // stashed for renderGame()'s hit-flash decay, which has no deltaTime of its own
 
     // Ease the current zoom toward whatever the pinch gesture (or the last
@@ -298,6 +309,11 @@ void Renderer::render() {
         // 2026-10-17: level-up fanfare and achievement chime (ids match
         // MainActivity.playGameSound()). If both fire on the same frame,
         // the level-up fanfare wins -- playing both at once is just noise.
+        // 2026-11-28 (UAE story): a newly reached level opens its Chronicle chapter.
+        int storyStage = 0;
+        if (game_->consumeStoryPending(storyStage)) {
+            openChronicleNative(storyStage, storyStage, true);
+        }
         bool levelUpSound = game_->consumeLevelUpSoundPending();
         bool achievementSound = game_->consumeAchievementSoundPending();
         if (levelUpSound) {
@@ -445,6 +461,9 @@ void Renderer::render() {
     // renderNightOverlay()'s doc comment.
     renderNightOverlay();
 
+    // 2026-11-28: floating numbers, particles (see renderFx()).
+    renderFx();
+
     // Draw the HUD on top: resource counters, goal banner, notifications,
     // action bar, and (when toggled) the inventory panel. All fixed to
     // screen/view space, ignoring camera pan and zoom.
@@ -481,8 +500,8 @@ void Renderer::gameToView(float gameX, float gameY, bool useCamera, float &outVi
     // (see GameLogic::getOriginX/Y) -- it never moves, even as more terrain
     // gets generated around it, so this offset stays stable across the whole
     // game rather than jumping every time the explored area grows.
-    float offsetX = -game_->getOriginX() * tileSize + (useCamera ? cameraX_ : 0.0f);
-    float offsetY = -game_->getOriginY() * tileSize + (useCamera ? cameraY_ : 0.0f);
+    float offsetX = -game_->getOriginX() * tileSize + (useCamera ? cameraX_ + shakeX_ : 0.0f);
+    float offsetY = -game_->getOriginY() * tileSize + (useCamera ? cameraY_ + shakeY_ : 0.0f);
 
     outViewX = offsetX + gameX * tileSize;
     outViewY = offsetY + gameY * tileSize;
@@ -566,6 +585,175 @@ void Renderer::drawUiSprite(int modelIndex, float viewX, float viewY, float half
     shader_->drawModel(models_[modelIndex], m);
 }
 
+// ---- 2026-11-28: "juice" -- floating numbers, particles, screen shake -------
+void Renderer::fxBurst(float x, float y, int count, int model, float r, float g, float b, float speed, float size) {
+    if (model < 0) return;
+    for (int i = 0; i < count && fxParticles_.size() < 400; ++i) {
+        float a = (float) (rand() % 628) / 100.0f;
+        float v = speed * (0.5f + (float) (rand() % 1000) / 1000.0f);
+        FxParticle p{};
+        p.x = x;
+        p.y = y + 0.15f;
+        p.vx = std::cos(a) * v;
+        p.vy = std::sin(a) * v * 0.6f + speed * 0.7f;
+        p.gravity = speed * 2.4f;
+        p.life = 0.45f + 0.3f * (float) (rand() % 1000) / 1000.0f;
+        p.size = size * (0.7f + 0.6f * (float) (rand() % 1000) / 1000.0f);
+        p.grow = 0.0f;
+        p.r = r;
+        p.g = g;
+        p.b = b;
+        p.alpha = 1.0f;
+        p.model = model;
+        fxParticles_.push_back(p);
+    }
+}
+
+void Renderer::fxFloater(float x, float y, int amount, int icon, float scale) {
+    // Merge with a fresh floater of the same kind at the same spot, so one
+    // villager's ticks read as one growing number instead of a stack.
+    for (auto &f : fxFloaters_) {
+        if (f.icon == icon && f.age < 0.25f && std::fabs(f.x - x) < 0.4f && std::fabs(f.y - y) < 0.4f) {
+            f.amount += amount;
+            return;
+        }
+    }
+    if (fxFloaters_.size() >= 40) fxFloaters_.erase(fxFloaters_.begin());
+    fxFloaters_.push_back({x, y, 0.0f, 1.2f, scale, amount, icon});
+}
+
+void Renderer::renderFx() {
+    if (!game_) return;
+    float dt = lastFrameDeltaTime_;
+    float aspect = (float) width_ / height_;
+    auto onScreen = [&](float gx, float gy) {
+        float vx, vy;
+        gameToView(gx, gy, true, vx, vy);
+        return std::fabs(vx) < kProjectionHalfHeight * aspect + 0.2f && std::fabs(vy) < kProjectionHalfHeight + 0.2f;
+    };
+
+    fxScratch_.clear();
+    game_->takeFxEvents(fxScratch_);
+    for (const auto &ev : fxScratch_) {
+        if (!onScreen(ev.x, ev.y)) continue;
+        switch (ev.type) {
+            case FxType::WOOD:
+                fxFloater(ev.x, ev.y, ev.amount, modelFxWood_, 1.0f);
+                fxBurst(ev.x, ev.y, 3, modelFxDot_, 0.62f, 0.42f, 0.22f, 0.9f, 0.06f);
+                break;
+            case FxType::GOLD:
+                fxFloater(ev.x, ev.y, ev.amount, modelFxGold_, 1.0f);
+                fxBurst(ev.x, ev.y, 3, modelFxSpark_, 1.0f, 0.93f, 0.65f, 1.1f, 0.07f);
+                break;
+            case FxType::FOOD:
+                fxFloater(ev.x, ev.y, ev.amount, modelResourceFood_, 1.0f);
+                fxBurst(ev.x, ev.y, 2, modelFxDot_, 0.55f, 0.85f, 0.35f, 0.8f, 0.05f);
+                break;
+            case FxType::HIT:
+                fxBurst(ev.x, ev.y + 0.15f, 4, modelFxSpark_, 1.0f, 0.95f, 0.75f, 1.5f, 0.06f);
+                break;
+            case FxType::HEAVY_HIT:
+                fxBurst(ev.x, ev.y + 0.15f, 8, modelFxSpark_, 1.0f, 0.62f, 0.3f, 2.0f, 0.09f);
+                fxBurst(ev.x, ev.y, 4, modelFxPuff_, 0.85f, 0.75f, 0.6f, 0.6f, 0.22f);
+                shakeTime_ = kShakeSeconds;
+                shakeMag_ = std::min(0.03f, 0.01f + (float) ev.amount * 0.0004f);
+                break;
+            case FxType::BUILT:
+                for (int i = 0; i < 12 && fxParticles_.size() < 400; ++i) {
+                    float a = (float) i * 0.5236f;
+                    FxParticle p{};
+                    p.x = ev.x + std::cos(a) * 0.9f;
+                    p.y = ev.y + std::sin(a) * 0.6f;
+                    p.vx = std::cos(a) * 0.5f;
+                    p.vy = 0.25f;
+                    p.life = 0.9f;
+                    p.size = 0.28f;
+                    p.grow = 1.2f;
+                    p.r = 0.9f;
+                    p.g = 0.82f;
+                    p.b = 0.66f;
+                    p.alpha = 0.8f;
+                    p.model = modelFxPuff_;
+                    if (p.model >= 0) fxParticles_.push_back(p);
+                }
+                fxBurst(ev.x, ev.y + 0.5f, 8, modelFxSpark_, 1.0f, 0.95f, 0.7f, 1.6f, 0.08f);
+                break;
+            case FxType::REWARD:
+                fxFloater(ev.x, ev.y + 0.4f, ev.amount, modelFxGold_, 1.5f);
+                fxBurst(ev.x, ev.y + 0.3f, 10, modelFxSpark_, 1.0f, 0.86f, 0.3f, 1.8f, 0.08f);
+                break;
+        }
+    }
+
+    // Dust puffs around anything under construction.
+    constructionDustTimer_ += dt;
+    if (constructionDustTimer_ >= 0.3f) {
+        constructionDustTimer_ = 0.0f;
+        for (const auto &e : game_->getEntities()) {
+            if (!e->isUnderConstruction || !onScreen(e->position.x, e->position.y)) continue;
+            if (fxParticles_.size() >= 400) break;
+            FxParticle p{};
+            p.x = e->position.x + ((float) (rand() % 1000) / 1000.0f - 0.5f) * 1.6f;
+            p.y = e->position.y - 0.3f + ((float) (rand() % 1000) / 1000.0f) * 0.4f;
+            p.vx = ((float) (rand() % 1000) / 1000.0f - 0.5f) * 0.3f;
+            p.vy = 0.35f;
+            p.life = 1.1f;
+            p.size = 0.18f;
+            p.grow = 1.0f;
+            p.r = 0.86f;
+            p.g = 0.76f;
+            p.b = 0.58f;
+            p.alpha = 0.7f;
+            p.model = modelFxPuff_;
+            if (p.model >= 0) fxParticles_.push_back(p);
+        }
+    }
+
+    // Particles (game space).
+    for (auto &p : fxParticles_) {
+        p.age += dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy -= p.gravity * dt;
+    }
+    fxParticles_.erase(std::remove_if(fxParticles_.begin(), fxParticles_.end(),
+                                      [](const FxParticle &p) { return p.age >= p.life; }),
+                       fxParticles_.end());
+    for (const auto &p : fxParticles_) {
+        float t = p.age / p.life;
+        shader_->setColor(p.r, p.g, p.b, p.alpha * (1.0f - t));
+        drawSprite(p.model, p.x, p.y, p.size * (1.0f + p.grow * t), true);
+    }
+
+    // Floating "+N" numbers: icon, plus sign, digits; rise and fade.
+    for (auto &f : fxFloaters_) f.age += dt;
+    fxFloaters_.erase(std::remove_if(fxFloaters_.begin(), fxFloaters_.end(),
+                                     [](const FxFloater &f) { return f.age >= f.life; }),
+                      fxFloaters_.end());
+    for (const auto &f : fxFloaters_) {
+        float t = f.age / f.life;
+        float vx, vy;
+        gameToView(f.x, f.y + 0.35f + t * 0.9f, true, vx, vy);
+        float alpha = t < 0.6f ? 1.0f : 1.0f - (t - 0.6f) / 0.4f;
+        float dh = 0.028f * std::max(0.7f, std::min(1.4f, zoomLevel_)) * f.scale;
+        if (t < 0.12f) dh *= 0.7f + 0.45f * (t / 0.12f); // quick pop-in
+        int digits = 1;
+        for (int v = f.amount; v >= 10; v /= 10) ++digits;
+        float digitHalfW = dh * (64.0f / 96.0f);
+        float iconHalf = dh * 1.25f;
+        float gap = dh * 0.25f;
+        float total = iconHalf * 2.0f + gap + digitHalfW * 2.0f + gap + digitHalfW * 2.15f * (float) digits;
+        float cx = vx - total * 0.5f;
+        shader_->setColor(1.0f, 1.0f, 1.0f, alpha);
+        drawUiSprite(f.icon, cx + iconHalf, vy, iconHalf, iconHalf);
+        cx += iconHalf * 2.0f + gap;
+        drawUiSprite(modelDigitPlus_, cx + digitHalfW, vy, digitHalfW, dh);
+        cx += digitHalfW * 2.0f + gap;
+        drawNumber(f.amount, cx, vy, dh, alpha);
+    }
+    shader_->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+}
+
 void Renderer::renderGame() {
     if (!game_ || models_.empty()) return;
 
@@ -607,17 +795,92 @@ void Renderer::renderGame() {
 
     // Draw Map: each tile gets its own sprite (grass / wood / gold) instead of
     // a tinted placeholder, so the terrain actually reads at a glance.
+    // 2026-11-28 (UAE map): ground first (sea, sand, beach, mountain...),
+    // then resources on top in a second pass from north to south, so a palm
+    // standing in front (further south) overlaps the one behind it.
     for (int y = drawMinY; y <= drawMaxY; ++y) {
         for (int x = drawMinX; x <= drawMaxX; ++x) {
-            int modelIndex;
-            switch (game_->getTileType(x, y)) {
-                case TileType::WOOD: modelIndex = modelWood_; break;
-                case TileType::GOLD: modelIndex = modelGold_; break;
-                case TileType::GRASS:
-                default: modelIndex = modelGrass_; break;
-            }
-
+            int modelIndex = modelTerrain_[(int) game_->getTerrain(x, y) & 7];
+            if (modelIndex < 0) modelIndex = modelGrass_;
             drawSprite(modelIndex, (float) x, (float) y, 0.5f, true);
+        }
+    }
+    // 2026-11-28: soft coastline and moving water (art: tools/uae_map/make_shore.py).
+    // On LAND tiles a corner facing open water is cut into a curve; on SEA tiles
+    // a wavy beach strip faces each land neighbour and inner corners are filled
+    // with beach. A foam line on each piece drifts in and out; open water gets a
+    // few fading glints. All pieces are drawn rotated from one "land to the
+    // north / top-left" image (positive angle = counter-clockwise).
+    {
+        auto isLand = [&](int ax, int ay) { return game_->getTerrain(ax, ay) != TerrainType::SEA; };
+        const float kHalfPi = 1.5707963f;
+        const int cdx[4] = {-1, -1, 1, 1};   // corners: NW, SW, SE, NE
+        const int cdy[4] = {1, -1, -1, 1};
+        const float cang[4] = {0.0f, kHalfPi, 2.0f * kHalfPi, -kHalfPi};
+        const int edx[4] = {0, -1, 0, 1};    // edges (land side): N, W, S, E
+        const int edy[4] = {1, 0, -1, 0};
+        const float eang[4] = {0.0f, kHalfPi, 2.0f * kHalfPi, -kHalfPi};
+        for (int y = drawMinY; y <= drawMaxY; ++y) {
+            for (int x = drawMinX; x <= drawMaxX; ++x) {
+                float phase = animTime_ * 1.7f + (float) (x * 3 + y * 5) * 0.37f;
+                float foamAlpha = 0.6f + 0.4f * std::sin(phase);
+                float surf = 0.035f * std::sin(phase);
+                if (isLand(x, y)) {
+                    for (int k = 0; k < 4; ++k) {
+                        if (isLand(x + cdx[k], y) || isLand(x, y + cdy[k])) continue;
+                        drawSpriteRotated(modelLandCut_, (float) x, (float) y, 0.5f, cang[k]);
+                        shader_->setColor(1.0f, 1.0f, 1.0f, foamAlpha);
+                        drawSpriteRotated(modelLandCutFoam_, (float) x, (float) y, 0.5f, cang[k]);
+                        shader_->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+                    }
+                    continue;
+                }
+                if (((x * 7 + y * 13) & 3) == 0 && modelSeaGlint_ >= 0) {
+                    float glint = std::sin(animTime_ * 0.9f + (float) x * 1.7f + (float) y * 2.3f);
+                    if (glint > 0.0f) {
+                        shader_->setColor(1.0f, 1.0f, 1.0f, 0.35f * glint);
+                        drawSprite(modelSeaGlint_, (float) x + 0.06f * std::sin(animTime_ * 0.5f + (float) y),
+                                   (float) y, 0.5f, true);
+                        shader_->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+                    }
+                }
+                for (int k = 0; k < 4; ++k) {
+                    if (!isLand(x + edx[k], y + edy[k])) continue;
+                    drawSpriteRotated(modelShoreEdge_, (float) x, (float) y, 0.5f, eang[k]);
+                    shader_->setColor(1.0f, 1.0f, 1.0f, foamAlpha);
+                    drawSpriteRotated(modelShoreEdgeFoam_, (float) x - (float) edx[k] * surf,
+                                      (float) y - (float) edy[k] * surf, 0.5f, eang[k]);
+                    shader_->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+                }
+                for (int k = 0; k < 4; ++k) {
+                    if (!isLand(x + cdx[k], y) || !isLand(x, y + cdy[k])) continue;
+                    drawSpriteRotated(modelSeaFill_, (float) x, (float) y, 0.5f, cang[k]);
+                    shader_->setColor(1.0f, 1.0f, 1.0f, foamAlpha);
+                    drawSpriteRotated(modelSeaFillFoam_, (float) x, (float) y, 0.5f, cang[k]);
+                    shader_->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+                }
+            }
+        }
+    }
+
+    for (int y = drawMaxY; y >= drawMinY; --y) {
+        for (int x = drawMinX; x <= drawMaxX; ++x) {
+            TileType resource = game_->getTileType(x, y);
+            if (resource == TileType::GRASS) continue;
+            TerrainType ground = game_->getTerrain(x, y);
+            int overlay;
+            float scale = 0.5f;
+            if (resource == TileType::WOOD) {
+                scale = 0.58f;
+                if (ground == TerrainType::MANGROVE) overlay = modelResMangrove_;
+                else if (ground == TerrainType::OASIS || ground == TerrainType::COAST) overlay = modelResPalm_;
+                else overlay = modelResGhaf_;
+                if (overlay < 0) overlay = modelWood_;
+            } else {
+                overlay = (ground == TerrainType::COAST) ? modelResPearl_ : modelResCopper_;
+                if (overlay < 0) overlay = modelGold_;
+            }
+            drawSprite(overlay, (float) x, (float) y, scale, true);
         }
     }
 
@@ -632,7 +895,8 @@ void Renderer::renderGame() {
                            entity->type == EntityType::HOUSE ||
                            entity->type == EntityType::FARM ||
                            entity->type == EntityType::ENEMY_CAMP ||
-                           entity->type == EntityType::MONUMENT);
+                           entity->type == EntityType::MONUMENT ||
+                           entity->type == EntityType::OUTPOST);
         // 2026-09-07: bumped House/Farm/Soldier/Villager/Wolf/Sheep 50% on
         // top of the 2026-09-06 pass, then followed up with the same 50%
         // bump for Town Center and Enemy Camp too.
@@ -640,6 +904,7 @@ void Renderer::renderGame() {
         if (entity->type == EntityType::HOUSE) baseScale *= 2.4f;
         if (entity->type == EntityType::FARM) baseScale *= 2.7f;
         if (entity->type == EntityType::ENEMY_CAMP) baseScale *= 2.25f;
+        if (entity->type == EntityType::OUTPOST) baseScale *= 2.6f;
         // 2026-09-10: a camp that's been left alone and grown stronger (see
         // GameLogic::updateCampGrowth()) reads that way visually too -- same
         // small per-level growth curve as a House/Farm's upgrade bump below,
@@ -946,6 +1211,7 @@ void Renderer::renderGame() {
             case EntityType::RABBIT: modelIndex = modelRabbit_; break;
             case EntityType::CHICKEN: modelIndex = modelChicken_; break;
             case EntityType::MERCHANT: modelIndex = modelMerchant_; break;
+            case EntityType::OUTPOST: modelIndex = modelOutpost_; break;
             case EntityType::FARM:
             default: modelIndex = modelFarm_; break;
         }
@@ -1206,7 +1472,7 @@ void Renderer::renderGame() {
     // Group/Select-Area UI, per the user's request.
 }
 
-float Renderer::drawNumber(int value, float x, float y, float digitHalfHeight) {
+float Renderer::drawNumber(int value, float x, float y, float digitHalfHeight, float alpha) {
     if (value < 0) value = 0;
 
     char buffer[12];
@@ -1243,7 +1509,7 @@ float Renderer::drawNumber(int value, float x, float y, float digitHalfHeight) {
             Utility::buildTranslationMatrix(m, cursor, y, 0.0f);
             m[0] *= digitHalfWidth;
             m[5] *= digitHalfHeight;
-            shader_->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+            shader_->setColor(1.0f, 1.0f, 1.0f, alpha);
             shader_->drawModel(models_[modelDigits_[digit]], m);
         }
         cursor += advance;
@@ -1330,6 +1596,18 @@ bool Renderer::handleUiTap(float viewX, float viewY) {
             showBuildPopup_ = false;
             showArmyPopup_ = false;
             openAchievementsNative();
+            return true;
+        }
+    }
+
+    // 2026-11-28 (UAE story): tapping the "Level N" strip under the banner
+    // opens the Chronicle at the current chapter. Same box as its backdrop
+    // in renderHud() (row2Y = statRowY() - 0.22, half-size 0.62 x 0.13).
+    {
+        float row2Y = statRowY() - 0.22f;
+        if (viewX >= -0.62f && viewX <= 0.62f && viewY >= row2Y - 0.13f && viewY <= row2Y + 0.13f) {
+            int stage = std::min(game_->getGoalStage(), game_->getGoalStageCount());
+            openChronicleNative(stage, stage, false);
             return true;
         }
     }
@@ -1442,12 +1720,15 @@ bool Renderer::handleUiTap(float viewX, float viewY) {
                     } else if (game_->canAffordMonument(type)) {
                         buildMode_ = BuildMode::MONUMENT;
                         selectedMonumentType_ = type;
+                    } else if (game_->isMonumentUnderway()) {
+                        showAndroidMessage("A Wind Tower is already rising -- it has to be paid off before you start another.");
                     } else {
-                        char msg[128];
+                        char msg[200];
                         std::snprintf(msg, sizeof(msg),
-                                      "Not enough resources. %d wood, %d gold, and %d food needed.",
-                                      game_->getMonumentWoodCost(type), game_->getMonumentGoldCost(type),
-                                      game_->getMonumentFoodCost(type));
+                                      "To lay a Wind Tower's foundations you need %d wood, %d gold and %d food. "
+                                      "The rest is paid in instalments as it rises.",
+                                      game_->getMonumentDepositWood(type), game_->getMonumentDepositGold(type),
+                                      game_->getMonumentDepositFood(type));
                         showAndroidMessage(msg);
                     }
                     break;
@@ -2645,14 +2926,14 @@ void Renderer::renderHud() {
         };
 
         drawTradeRow(0, modelLabelSellTrees_, modelWood_, GameLogic::kSellWoodAmount, modelGold_,
-                     GameLogic::kSellWoodGoldYield, game_->getWood() >= GameLogic::kSellWoodAmount, true);
+                     game_->getSellWoodGoldYield(), game_->getWood() >= GameLogic::kSellWoodAmount, true);
         drawTradeRow(1, modelLabelSellFruits_, modelResourceFood_, GameLogic::kSellFoodAmount, modelGold_,
-                     GameLogic::kSellFoodGoldYield, game_->getFood() >= GameLogic::kSellFoodAmount, true);
+                     game_->getSellFoodGoldYield(), game_->getFood() >= GameLogic::kSellFoodAmount, true);
         bool affordBuy = game_->getGold() >= GameLogic::kBuyGoldCost;
         drawTradeRow(2, modelLabelBuyTrees_, modelGold_, GameLogic::kBuyGoldCost, modelWood_,
-                     GameLogic::kBuyWoodYield, affordBuy, false);
+                     game_->getBuyWoodYield(), affordBuy, false);
         drawTradeRow(3, modelLabelBuyFood_, modelGold_, GameLogic::kBuyGoldCost, modelResourceFood_,
-                     GameLogic::kBuyFoodYield, affordBuy, false);
+                     game_->getBuyFoodYield(), affordBuy, false);
     }
 
     // 2026-09-12: Build popup draw -- House and Farm rows, replacing their
@@ -3331,6 +3612,34 @@ void Renderer::createModels() {
     queueSprite("tile_grass.png", &modelGrass_);
     queueSprite("tile_wood.png", &modelWood_);
     queueSprite("tile_gold.png", &modelGold_);
+    // UAE map terrain, in TerrainType order: SEA, DESERT, COAST, MOUNTAIN, OASIS, MANGROVE, BORDER, SABKHA
+    queueSprite("tile_sea.png", &modelTerrain_[0]);
+    queueSprite("tile_sand.png", &modelTerrain_[1]);
+    queueSprite("tile_coast.png", &modelTerrain_[2]);
+    queueSprite("tile_mountain.png", &modelTerrain_[3]);
+    queueSprite("tile_oasis.png", &modelTerrain_[4]);
+    queueSprite("tile_mangrove.png", &modelTerrain_[5]);
+    queueSprite("tile_border.png", &modelTerrain_[6]);
+    queueSprite("tile_sabkha.png", &modelTerrain_[7]);
+    queueSprite("res_palm.png", &modelResPalm_);
+    queueSprite("res_ghaf.png", &modelResGhaf_);
+    queueSprite("res_mangrove.png", &modelResMangrove_);
+    queueSprite("res_pearl.png", &modelResPearl_);
+    queueSprite("res_copper.png", &modelResCopper_);
+    queueSprite("shore_edge.png", &modelShoreEdge_);
+    queueSprite("shore_edge_foam.png", &modelShoreEdgeFoam_);
+    queueSprite("land_cut.png", &modelLandCut_);
+    queueSprite("land_cut_foam.png", &modelLandCutFoam_);
+    queueSprite("sea_fill.png", &modelSeaFill_);
+    queueSprite("sea_fill_foam.png", &modelSeaFillFoam_);
+    queueSprite("sea_glint.png", &modelSeaGlint_);
+    queueSprite("digit_plus.png", &modelDigitPlus_);
+    queueSprite("fx_wood.png", &modelFxWood_);
+    queueSprite("fx_gold.png", &modelFxGold_);
+    queueSprite("fx_dot.png", &modelFxDot_);
+    queueSprite("fx_spark.png", &modelFxSpark_);
+    queueSprite("fx_puff.png", &modelFxPuff_);
+    queueSprite("outpost.png", &modelOutpost_);
     queueSprite("villager_idle.png", &modelVillagerIdle_);
     // 2026-09-09: villager's full multi-frame walk/run/chop cycles, cut from
     // the user's own detailed reference sprite sheet -- see
@@ -3774,7 +4083,7 @@ void Renderer::handleInput() {
                                               game_->getWoodCostHouse());
                                 showAndroidMessage(msg);
                             } else {
-                                showAndroidMessage("Can't build there -- pick a clear grass tile.");
+                                showAndroidMessage("Can't build there -- pick open sand, clear of water, mountains and trees.");
                             }
                         } else if (buildMode_ == BuildMode::FARM) {
                             if (game_->tryBuildFarm(gameX, gameY)) {
@@ -3786,21 +4095,24 @@ void Renderer::handleInput() {
                                               game_->getWoodCostFarm(), game_->getGoldCostFarm());
                                 showAndroidMessage(msg);
                             } else {
-                                showAndroidMessage("Can't build there -- pick a clear grass tile.");
+                                showAndroidMessage("Can't build there -- pick open sand, clear of water, mountains and trees.");
                             }
                         } else if (buildMode_ == BuildMode::MONUMENT) {
                             if (game_->tryBuildMonument(selectedMonumentType_, gameX, gameY)) {
                                 buildMode_ = BuildMode::NONE;
+                            } else if (game_->isMonumentUnderway()) {
+                                buildMode_ = BuildMode::NONE;
+                                showAndroidMessage("A Wind Tower is already rising -- it has to be paid off before you start another.");
                             } else if (!game_->canAffordMonument(selectedMonumentType_)) {
-                                char msg[128];
-                                std::snprintf(msg, sizeof(msg),
-                                              "Not enough resources. %d wood, %d gold, and %d food needed.",
-                                              game_->getMonumentWoodCost(selectedMonumentType_),
-                                              game_->getMonumentGoldCost(selectedMonumentType_),
-                                              game_->getMonumentFoodCost(selectedMonumentType_));
-                                showAndroidMessage(msg);
+                                char msg[200];
+                        std::snprintf(msg, sizeof(msg),
+                                      "To lay a Wind Tower's foundations you need %d wood, %d gold and %d food. "
+                                      "The rest is paid in instalments as it rises.",
+                                      game_->getMonumentDepositWood(selectedMonumentType_), game_->getMonumentDepositGold(selectedMonumentType_),
+                                      game_->getMonumentDepositFood(selectedMonumentType_));
+                        showAndroidMessage(msg);
                             } else {
-                                showAndroidMessage("Can't build there -- pick a clear grass tile.");
+                                showAndroidMessage("Can't build there -- pick open sand, clear of water, mountains and trees.");
                             }
                         } else {
                             game_->handleTap(gameX, gameY);
@@ -4275,6 +4587,30 @@ void Renderer::closeAllPopups() {
     showArmyPopup_ = false;
     showAchievementsPopup_ = false;
     buildMode_ = BuildMode::NONE;
+}
+
+void Renderer::openChronicleNative(int stage, int unlockedStage, bool isNew) {
+    // Same attach/call/detach pattern as openSettingsNative().
+    if (!app_ || !app_->activity || !app_->activity->vm || !app_->activity->javaGameActivity) {
+        return;
+    }
+    JavaVM *vm = app_->activity->vm;
+    JNIEnv *env = nullptr;
+    jint attachResult = vm->AttachCurrentThread(&env, nullptr);
+    if (attachResult != JNI_OK || env == nullptr) {
+        return;
+    }
+    jobject activityObj = app_->activity->javaGameActivity;
+    jclass activityClass = env->GetObjectClass(activityObj);
+    if (activityClass) {
+        jmethodID method = env->GetMethodID(activityClass, "openChronicle", "(IIZ)V");
+        if (method) {
+            env->CallVoidMethod(activityObj, method, (jint) stage, (jint) unlockedStage,
+                                (jboolean) (isNew ? JNI_TRUE : JNI_FALSE));
+        }
+        env->DeleteLocalRef(activityClass);
+    }
+    vm->DetachCurrentThread();
 }
 
 void Renderer::openAchievementsNative() {

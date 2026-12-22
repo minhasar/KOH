@@ -227,6 +227,52 @@ private:
     int modelGrass_ = -1;
     int modelWood_ = -1;
     int modelGold_ = -1;
+    // 2026-11-28 (UAE map): ground tile per TerrainType (indexed by its value)
+    // and the resource overlays drawn on top of WOOD/GOLD tiles.
+    int modelTerrain_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int modelResPalm_ = -1;
+    int modelResGhaf_ = -1;
+    int modelResMangrove_ = -1;
+    int modelResPearl_ = -1;
+    int modelResCopper_ = -1;
+    // 2026-11-28: soft coastline + water (tools/uae_map/make_shore.py) and
+    // "juice" sprites (tools/uae_map/make_fx.py).
+    int modelShoreEdge_ = -1;
+    int modelShoreEdgeFoam_ = -1;
+    int modelLandCut_ = -1;
+    int modelLandCutFoam_ = -1;
+    int modelSeaFill_ = -1;
+    int modelSeaFillFoam_ = -1;
+    int modelSeaGlint_ = -1;
+    int modelDigitPlus_ = -1;
+    int modelFxWood_ = -1;
+    int modelFxGold_ = -1;
+    int modelFxDot_ = -1;
+    int modelFxSpark_ = -1;
+    int modelFxPuff_ = -1;
+    int modelOutpost_ = -1; // 2026-11-28: claimed emirate fort
+
+    // "Juice" state, all cosmetic (see renderFx()).
+    struct FxParticle {
+        float x, y, vx, vy, gravity, age, life, size, grow, r, g, b, alpha;
+        int model;
+    };
+    struct FxFloater {
+        float x, y, age, life, scale;
+        int amount, icon;
+    };
+    std::vector<FxParticle> fxParticles_;
+    std::vector<FxFloater> fxFloaters_;
+    std::vector<FxEvent> fxScratch_;
+    float constructionDustTimer_ = 0.0f;
+    static constexpr float kShakeSeconds = 0.35f;
+    float shakeTime_ = 0.0f;
+    float shakeMag_ = 0.0f;
+    float shakeX_ = 0.0f;
+    float shakeY_ = 0.0f;
+    void renderFx();
+    void fxBurst(float x, float y, int count, int model, float r, float g, float b, float speed, float size);
+    void fxFloater(float x, float y, int amount, int icon, float scale);
     // 2026-09-09: villager animation, rebuilt from the user's own detailed
     // reference sprite sheet (8 walk frames, 8 run frames, 8 axe-swing
     // frames) -- same treatment as the FOOT soldier's own sheet just before
@@ -1053,7 +1099,7 @@ private:
      * at (x, y). Returns the total width drawn, in view-space units, so
      * callers can lay out what comes next.
      */
-    float drawNumber(int value, float x, float y, float digitHalfHeight);
+    float drawNumber(int value, float x, float y, float digitHalfHeight, float alpha = 1.0f);
 
     /*!
      * Draws the round progress ring (see modelProgressRing_/
@@ -1170,6 +1216,14 @@ private:
      * popup. Same attach/call/detach pattern as openSettingsNative().
      */
     void openAchievementsNative();
+
+    /*!
+     * 2026-11-28 (UAE story): opens the Chronicle card for 0-based goal stage
+     * `stage` (MainActivity.openChronicle), letting the player page back
+     * through chapters up to `unlockedStage`. isNew = a just-reached level
+     * (shows the "New chapter" ribbon and waits for other overlays to close).
+     */
+    void openChronicleNative(int stage, int unlockedStage, bool isNew);
 };
 
 #endif //ANDROIDGLINVESTIGATIONS_RENDERER_H

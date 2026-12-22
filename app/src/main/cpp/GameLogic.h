@@ -21,6 +21,40 @@ struct Vector2f {
     float x, y;
 };
 
+// 2026-11-28 ("juice"): small visual-effect events the game logic emits for
+// the renderer to animate -- floating "+5" numbers, particles, screen shake.
+// Purely cosmetic; never saved; suppressed during offline catch-up.
+enum class FxType : unsigned char {
+    WOOD,       // a villager gathered wood (amount = yield)
+    GOLD,       // a villager gathered gold -- pearls / copper (amount = yield)
+    FOOD,       // a farm harvest or a hunt (amount = yield)
+    HIT,        // a light blow in combat
+    HEAVY_HIT,  // a big blow (Desert Ghoul, camel bull, hyena) -- shakes the screen
+    BUILT,      // a building finished
+    REWARD      // gold reward for a victory (amount = gold)
+};
+struct FxEvent {
+    FxType type;
+    float x, y;
+    int amount;
+};
+
+// 2026-11-28: the world is now a fixed map of the UAE (UaeMapData.h, generated
+// from Natural Earth boundaries by make_map.py), 1 tile = 1 km, starting on Abu
+// Dhabi island. Terrain is the ground layer; TileType (below) stays the
+// resource layer on top of it (GRASS = "no resource here"). Values must match
+// the codes written by make_map.py.
+enum class TerrainType : unsigned char {
+    SEA = 0,       // not walkable
+    DESERT = 1,    // open sand: walkable, buildable
+    COAST = 2,     // beach: walkable, buildable; pearl beds offshore
+    MOUNTAIN = 3,  // Hajar range / Jebel Hafeet: walkable, not buildable; copper
+    OASIS = 4,     // date-palm groves (Liwa, Al Ain, Dhaid, Hatta): walkable, buildable
+    MANGROVE = 5,  // mangrove shore: walkable, not buildable; wood
+    BORDER = 6,    // neighbouring country: not walkable
+    SABKHA = 7     // salt flat: walkable, not buildable, barren
+};
+
 // Appended to in this order as features were added -- never reordered, since
 // an entity's type is persisted as a raw int in the save file (see
 // GameLogic::saveToFile/loadFromFile) and reordering would silently
@@ -45,7 +79,8 @@ enum class EntityType {
                 // randomly across the map -- a VILLAGER (not a soldier) catches one for a small,
                 // quick food reward, see the CHICKEN branch in handleTap() and the VILLAGER branch
                 // in update()
-    MERCHANT,   // 2026-09-10: a rare, harmless wandering-event spawn -- appears at random on the
+    MERCHANT,
+    OUTPOST,    // 2026-11-28: a claimed emirate's fort (see GameLogic::claimRegion())   // 2026-09-10: a rare, harmless wandering-event spawn -- appears at random on the
                 // map every so often and sits there until tapped, at which point it hands over a
                 // one-time bonus of gold/food/wood and disappears. See kMerchantSpawnIntervalSeconds,
                 // trySpawnMerchant(), and the MERCHANT branch in handleTap().
@@ -328,6 +363,35 @@ struct Entity {
     int veteranRank = 0;
     int nameIndex = -1;
 
+    // 2026-11-28 (emirates): an ENEMY_CAMP guarding one of the eight regions
+    // (GameLogic::kRegionCount) -- excluded from the normal camp cap and growth.
+    // -1 for everything else. Restored from the "RGN" save tag.
+    int regionId = -1;
+
+    // 2026-11-28 (economy fix): a Monument is paid in instalments while it
+    // rises (see GameLogic::payIntoMonument()). What is still owed, the total
+    // owed after the deposit, sub-unit payment carry, and the last 25% step
+    // announced. All zero for a fully paid monument (and for old saves).
+    int monumentDueWood = 0;
+    int monumentDueGold = 0;
+    int monumentDueFood = 0;
+    int monumentDueTotal = 0;
+    float monumentPayCarry = 0.0f;
+    int monumentMilestone = 0;
+
+    // 2026-11-28 (UAE map): terrain-aware routing. When the straight line to
+    // targetPosition crosses water or a border, update() plans a tile path (A*)
+    // and walks these waypoints first; empty means "walk straight". Planned
+    // for routeTarget; re-planned when the target moves more than a tile.
+    std::vector<Vector2f> route;
+    Vector2f routeTarget{0.0f, 0.0f};
+    bool routePlanned = false;
+    int routeForcedReplans = 0;
+    // Last position on walkable ground -- anything that shoves a unit into the
+    // sea (overlap pushes) is undone back to here at the end of update().
+    Vector2f lastLandPosition{0.0f, 0.0f};
+    bool hasLastLand = false;
+
     Entity(int id, EntityType type, float x, float y)
         : id(id), type(type), position({x, y}), targetPosition({x, y}) {}
 };
@@ -497,6 +561,34 @@ public:
      * start with a burst of sounds for things that happened while away.
      */
     bool consumeLevelUpSoundPending();
+    // 2026-11-28 (UAE story): true once per newly reached level (and once for
+    // level 1 in a fresh game) -- outStage is the 0-based goal stage whose
+    // Chronicle chapter should be shown. Never fires during offline catch-up.
+    bool consumeStoryPending(int &outStage);
+
+    // ---- 2026-11-28: uniting the emirates --------------------------------
+    // Region ids: 0 Dubai, 1 Sharjah, 2 Ajman, 3 Umm Al Quwain, 4 Ras Al
+    // Khaimah, 5 Fujairah (the six emirates besides Abu Dhabi), 6 Al Ain,
+    // 7 Liwa (inland regions of Abu Dhabi). Each starts guarded by a raider
+    // camp at its real location; destroying the camp claims it.
+    static constexpr int kRegionCount = 8;
+    static constexpr int kEmirateRegionCount = 6;
+    bool isRegionHeld(int region) const {
+        return region >= 0 && region < kRegionCount && regionHeld_[region];
+    }
+    int getEmiratesHeld() const; // Abu Dhabi + claimed emirates, 1..7
+    std::string getRegionsSnapshot() const;
+    void sendArmyToRegion(int region);
+    // Dubai: 50% better market trades.
+    int getSellWoodGoldYield() const { return regionHeld_[0] ? kSellWoodGoldYield * 3 / 2 : kSellWoodGoldYield; }
+    int getSellFoodGoldYield() const { return regionHeld_[0] ? kSellFoodGoldYield * 3 / 2 : kSellFoodGoldYield; }
+    int getBuyWoodYield() const { return regionHeld_[0] ? kBuyWoodYield * 3 / 2 : kBuyWoodYield; }
+    int getBuyFoodYield() const { return regionHeld_[0] ? kBuyFoodYield * 3 / 2 : kBuyFoodYield; }
+    // 2026-11-28 ("juice"): hands the renderer every effect event since the last call.
+    void takeFxEvents(std::vector<FxEvent> &out) {
+        out.swap(fxEvents_);
+        fxEvents_.clear();
+    }
     bool consumeAchievementSoundPending();
 
     /*!
@@ -566,7 +658,13 @@ public:
 
     bool canAffordHouse() const;
     bool canAffordFarm() const;
+    // 2026-11-28 (economy fix): true when the *deposit* can be paid and no other
+    // Monument is still being paid off -- the rest is paid in instalments.
     bool canAffordMonument(MonumentType type) const;
+    bool isMonumentUnderway() const;
+    int getMonumentDepositWood(MonumentType type) const;
+    int getMonumentDepositGold(MonumentType type) const;
+    int getMonumentDepositFood(MonumentType type) const;
     bool canHireWorker() const; // has a completed house, enough gold, and room
 
     bool isHiringWorker() const { return hireTimeRemaining_ > 0.0f; }
@@ -584,7 +682,8 @@ public:
     int getMonumentWoodCost(MonumentType type) const;
     int getMonumentGoldCost(MonumentType type) const;
     int getMonumentFoodCost(MonumentType type) const;
-    int getMaxVillagers() const { return kMaxVillagers; }
+    // 2026-11-28: Sharjah and Ajman each add 5 (see claimRegion()).
+    int getMaxVillagers() const { return kMaxVillagers + (regionHeld_[1] ? 5 : 0) + (regionHeld_[2] ? 5 : 0); }
     bool hasCompletedHouse() const { return hasCompletedBuildingOfType(EntityType::HOUSE); }
     int getCompletedHouseCount() const;
 
@@ -748,6 +847,12 @@ public:
     int getMaxY() const { return maxY_; }
 
     TileType getTileType(int x, int y) const;
+    // UAE map (2026-11-28). Tiles outside the map are SEA.
+    TerrainType getTerrain(int x, int y) const;
+    bool isWalkableTile(int x, int y) const;
+    bool isBuildableTerrain(int x, int y) const;
+    // Connected land area id (islands without a bridge differ); -1 = water/off-map.
+    int getLandComponent(int x, int y) const;
 
     const std::vector<std::shared_ptr<Entity>>& getEntities() const { return entities_; }
 
@@ -1110,6 +1215,20 @@ private:
     // saveToFile()/loadFromFile()) so a player who beats one, then closes
     // the app before beating the other two, doesn't have to re-fight an
     // already-won boss.
+    // 2026-11-28 (UAE story): highest goal stage whose Chronicle chapter has
+    // been shown; -1 = none yet. Persisted as the optional "STY" save tag.
+    int storyShownStage_ = -1;
+    // 2026-11-28 (emirates): see kRegionCount. Saved as the "RGN" tag.
+    bool regionHeld_[kRegionCount] = {false, false, false, false, false, false, false, false};
+    int regionCampId_[kRegionCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    float regionX_[kRegionCount] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float regionY_[kRegionCount] = {0, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<int> pendingRegionClaims_;
+    std::vector<FxEvent> fxEvents_; // see takeFxEvents()
+    void pushFx(FxType type, float x, float y, int amount) {
+        if (catchingUpSilently_ || fxEvents_.size() >= 256) return;
+        fxEvents_.push_back({type, x, y, amount});
+    }
     bool hasDefeatedGiantApe_ = false;
     bool hasDefeatedElephant_ = false;
     bool hasDefeatedBear_ = false;
@@ -1209,6 +1328,13 @@ private:
     static constexpr int kMonumentGoldCostDefault = 10000;
     static constexpr int kMonumentFoodCostDefault = 10000;
     static constexpr float kMonumentBuildSeconds = 30.0f;
+    // 2026-11-28 (economy fix): instead of banking 10,000 of everything (which
+    // raids made nearly impossible), a Monument starts with a deposit and is
+    // paid off from the stockpile as resources come in. Paid-in resources
+    // can't be stolen.
+    static constexpr float kMonumentDepositFrac = 0.10f;   // 10% up front
+    static constexpr float kMonumentPayPerSecond = 40.0f;  // most of EACH resource paid in per second
+    static constexpr int kMonumentPayReserve = 500;        // never drains a stock below this (leaves gold to hire soldiers)
 
     // Looks up the wood/gold/food price for a given MonumentType -- see the
     // doc comment on its definition in GameLogic.cpp for the exact table.
@@ -1396,7 +1522,7 @@ private:
     static constexpr int kRaiderDefeatXp = 20;
     // 2026-09-11: raised from 15% to 40%, per the user's request ("take 40%
     // of gold wood and food").
-    static constexpr float kRaidStealFraction = 0.40f; // 40% of current food/gold/wood
+    static constexpr float kRaidStealFraction = 0.20f; // 20% of current food/gold/wood (was 40%; economy fix 2026-11-28)
 
     // 2026-09-10: "building repair instead of only rebuild", per the user's
     // request -- a raider reaching a House/Farm used to destroy it outright
@@ -1464,7 +1590,7 @@ private:
     // steal percentage, not different building damage) and the same shared
     // kRaiderMonsterMinGapSeconds cooldown/withdraw-on-conclusion treatment
     // as every other way an ape's attack can end.
-    static constexpr float kApeBossStealFraction = 0.65f; // 65% of current food/gold/wood
+    static constexpr float kApeBossStealFraction = 0.30f; // 30% of current food/gold/wood (was 65%; economy fix 2026-11-28)
 
     // Elephant and bear: rare hostile wildlife, each roughly "as strong as
     // 5 foot soldiers combined" per the user's request -- a foot soldier is
@@ -1481,10 +1607,10 @@ private:
     // GIANT_APE exactly (see the SOLDIER branch's hostile-target search and
     // reward handling in update()), just without the Challenge-victory
     // fireworks -- that stays reserved for an actual startChallenge() camp.
-    static constexpr int kElephantHealth = 550;
-    static constexpr int kElephantAttack = 45;
-    static constexpr int kBearHealth = 450;
-    static constexpr int kBearAttack = 70;
+    static constexpr int kElephantHealth = 420; // camel bull (was 550; economy fix 2026-11-28)
+    static constexpr int kElephantAttack = 20;  // (was 45)
+    static constexpr int kBearHealth = 320;     // striped hyena (was 450)
+    static constexpr int kBearAttack = 24;      // (was 70)
     static constexpr int kElephantBearGoldReward = 120;
     static constexpr int kElephantBearWoodReward = 80;
     static constexpr int kElephantBearDefeatXp = 80;
@@ -1633,8 +1759,8 @@ private:
     // a pacing knob, harmless to restart at 0 after a load).
     float wealthRaiderCooldownRemaining_ = 0.0f;
     float wealthApeCooldownRemaining_ = 0.0f;
-    static constexpr float kWealthAttackThreshold = 2000.0f; // gold/wood/food level considered "very large"
-    static constexpr float kWealthAttackCooldownSeconds = 5.0f * 60.0f; // 5 min between wealth-triggered attacks
+    static constexpr float kWealthAttackThreshold = 5000.0f; // gold/wood/food level considered "very large" (was 2000; economy fix)
+    static constexpr float kWealthAttackCooldownSeconds = 8.0f * 60.0f; // 8 min between wealth-triggered attacks (was 5)
 
     // 2026-09-10: counts down to zero, then fires
     // arrangeIdleSoldiersIfClustered() and resets -- see that function's
@@ -2022,6 +2148,19 @@ private:
      * filtered to just wood (taskFilter == 1) or just gold (taskFilter ==
      * 2); 0 matches either. Returns false if nothing matched in range.
      */
+    bool isTileCoveredByBuilding(int tx, int ty) const;
+    bool isLineWalkable(float ax, float ay, float bx, float by) const;
+    bool planRoute(Vector2f from, Vector2f to, std::vector<Vector2f> &outRoute) const;
+    void updateRouteFor(Entity &e);
+    void moveRespectingTerrain(Entity &e, float stepX, float stepY);
+    void payIntoMonument(Entity &m, float deltaTime);
+    void initRegions();
+    void updateRegions();
+    void spawnRegionCamp(int region);
+    void claimRegion(int region);
+    int regionGoldBonus(int tx, int ty) const;
+    void relocateEntitiesOntoLand();
+    bool mapIndexFor(int x, int y, int &outIndex) const;
     bool findNearestResourceTile(float fromX, float fromY, int maxRadius,
                                   float &outX, float &outY, int taskFilter) const;
 
